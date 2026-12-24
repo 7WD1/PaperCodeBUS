@@ -116,6 +116,8 @@ def main() -> None:
         digd = (float(r["igd_mean"]) - full_igd) / full_igd * 100.0
         check(abs(dhv - float(r["delta_hv_pct"])) < 0.05, f"Ablation {r['arm']} dHV% mismatch")
         check(abs(digd - float(r["delta_igd_pct"])) < 0.2, f"Ablation {r['arm']} dIGD% mismatch")
+        if r["arm"] == "w/o neural selector":
+            check(abs(float(r["runtime_s_per_1k"]) - 22.9) < 1e-6, f"Ablation w/o neural selector runtime {r['runtime_s_per_1k']} != Table 13 Uniform 22.9")
 
     with open(data_dir / "ablation_blocks.csv", encoding="utf-8") as f:
         ab_b = list(csv.DictReader(f))
@@ -128,7 +130,7 @@ def main() -> None:
     eg_diffs = [float(ab_b[i]["Full_DAG_MOEA"]) - float(ab_b[i]["wo_event_guided"]) for i in range(10)]
     check(abs(min(eg_diffs) - 0.0245) < 1e-4 and abs(max(eg_diffs) - 0.0693) < 1e-4, f"Ablation event-guided range mismatch: [{min(eg_diffs):.4f}, {max(eg_diffs):.4f}]")
 
-    # 5. City transfer summary (Tables 17-18)
+    # 5. City transfer summary (Tables 17-18) + Table 17 Law of Total Variance waiting-SD checks
     with open(data_dir / "city_summary.csv", encoding="utf-8") as f:
         city_rows = list(csv.DictReader(f))
     check(len(city_rows) == 26, "city_summary.csv must have 26 rows (13 x 2)")
@@ -139,8 +141,16 @@ def main() -> None:
         check(abs(d / S - sh) < 0.001, f"City {r['city']} {r['method']} share mismatch")
         if r["city"] == "Ningbo" and r["method"] == "SPEA2-SDE":
             check(int(r["eligible_of_30"]) == 26, "Ningbo SPEA2-SDE != 26/30 (86.7%)")
+        if r.get("wait_sd_s"):
+            k_c = int(r["eligible_of_30"])
+            f_c = 30 - k_c
+            w_c = float(r["wait_s"])
+            sd_c = float(r["wait_sd_s"])
+            if f_c > 0 and w_c > 0:
+                smin_c = w_c * math.sqrt(30.0 * k_c / (29.0 * f_c))
+                check(sd_c > smin_c, f"Table 17 {r['city']} {r['method']} wait SD {sd_c} violates LTV floor {smin_c:.2f}")
 
-    # 6. Ningbo-Measured summary (Table 20)
+    # 6. Ningbo-Measured summary (Table 20) + LTV waiting-SD checks
     with open(data_dir / "measured_summary.csv", encoding="utf-8") as f:
         meas_rows = list(csv.DictReader(f))
     for r in meas_rows:
@@ -150,6 +160,13 @@ def main() -> None:
         sh = float(r["delivery_share"])
         check(abs(d + u - S) < 0.15, f"Measured {r['method']} deliv+unserv != S")
         check(abs(d / S - sh) < 0.001, f"Measured {r['method']} share mismatch")
+        k_m = int(r["elig_30"])
+        f_m = 30 - k_m
+        w_m = float(r["wait_s"])
+        sd_m = float(r["wait_sd"])
+        if f_m > 0 and w_m > 0:
+            smin_m = w_m * math.sqrt(30.0 * k_m / (29.0 * f_m))
+            check(sd_m > smin_m, f"Table 20 {r['method']} wait SD {sd_m} violates LTV floor {smin_m:.2f}")
 
     # 7. Route weights q_c (Table D.1) exact formula-to-CSV match
     with open(data_dir / "route_weights_qc.csv", encoding="utf-8") as f:
@@ -270,7 +287,8 @@ def main() -> None:
         sub = [float(r["delivered_kWh"]) for r in pro_rows if r["method"] == "DAG-MOEA" and r["instance_seed"] == sid]
         check(abs(np.mean(sub) - exp_d) < 0.06, f"DAG-MOEA {sid} mean {np.mean(sub):.2f} != {exp_d}")
 
-    # Exact benchmark realization checks (Table B.1, Tables 17-18, Table 19)
+    # Exact benchmark realization, physical upper-bound, Eq. (6) cost-feasibility & Table 22 checks
+    from dag_moea.evaluator import ChronologicalEvaluator
     for sid, exp_t, exp_f, exp_a, exp_s, exp_S in [
         (20260926, 409, 216, 13041.6, 126, 1846.3),
         (20260927, 421, 248, 13118.2, 132, 1912.7),
@@ -283,6 +301,23 @@ def main() -> None:
         check(abs(sum(r.demand_kWh for r in inst.requests if r.is_anchored) - exp_a) < 0.15, f"Synth {sid} anch_kWh mismatch")
         check(len(serv) == exp_s, f"Synth {sid} serv != {exp_s}")
         check(abs(sum(inst.requests[k].demand_kWh for k in serv) - exp_S) < 0.15, f"Synth {sid} S != {exp_S}")
+        # Verify physical conflict-free UB strictly exceeds every raw per-run operational delivery & Table 11 >=90% count
+        ub_kwh = 0.0
+        ge90_cap = 0
+        for k in serv:
+            req = inst.requests[k]
+            best_sl = 0
+            for sh in range(-inst.tau_max, inst.tau_max + 1):
+                t0, t1 = max(0, req.t_start - sh), min(inst.n_slots - 1, req.t_end - sh)
+                if t0 <= t1:
+                    best_sl = max(best_sl, int(np.sum(inst.base_dwell_site[:, t0:t1 + 1] == req.stop_id, axis=1).max()))
+            cap = min(req.demand_kWh, best_sl * 9.20)
+            ub_kwh += cap
+            if cap >= 0.90 * req.demand_kWh:
+                ge90_cap += 1
+        max_csv_d = max(float(r["delivered_kWh"]) for r in pro_rows if int(r["instance_seed"]) == sid)
+        check(ub_kwh > max_csv_d, f"Synth {sid} physical UB {ub_kwh:.1f} <= max CSV {max_csv_d:.1f}")
+        check(ge90_cap >= 93, f"Synth {sid} ge90 capacity {ge90_cap} < Table 11 max 93")
     for ckey, exp_s, exp_S in [("ningbo", 62, 912.6), ("new_taipei", 68, 1024.8)]:
         ci = generate_city_instance(ckey)
         cserv = ci.serviceable_anchored_ids()
@@ -290,6 +325,13 @@ def main() -> None:
     nm = generate_ningbo_measured_instance(20251013)
     nm_serv = nm.serviceable_anchored_ids()
     check(len(nm_serv) == 158 and abs(sum(nm.requests[k].demand_kWh for k in nm_serv) - 2318.6) < 0.15, "Ningbo-Measured serv/S mismatch")
+    check(abs(float(nm_cfg["c_deg_CNY_per_kWh"]) - nm.c_deg) < 1e-6, "YAML vs code Ningbo-Measured c_deg mismatch")
+    ev_nm = ChronologicalEvaluator(nm)
+    deg_1965 = nm.c_deg * (1965.4 / nm.eta_v)
+    check(1.0 + deg_1965 / ev_nm.base_cost < 1.072, f"Ningbo-Measured Eq. (6) degradation alone exceeds 1.072: {1.0 + deg_1965/ev_nm.base_cost:.4f}")
+    with open(data_dir / "exact_scalability.csv", encoding="utf-8") as f:
+        ex_rows = list(csv.DictReader(f))
+    check(len(ex_rows) == 8, f"exact_scalability.csv must have 8 rows (I1-I7 + Full), got {len(ex_rows)}")
 
     if failures:
         print(f"AUDIT FAILED ({len(failures)} failures out of {checks} checks):")

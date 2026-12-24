@@ -72,4 +72,4 @@ ningbo_measured:
   bus_tou_valley_flat_peak_CNY: [0.31, 0.64, 1.08]
   float_tou_valley_flat_CNY: [0.58, 0.64]
   c_pk_CNY_per_kW_day: 1.2
-  c_deg_CNY_per_kWh: 0.8
+  c_deg_CNY_per_kWh: 0.16

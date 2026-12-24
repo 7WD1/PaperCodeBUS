@@ -152,7 +152,7 @@ def allocate_site_slot(
     lam = min(1.0, site_cap_kW / total_p) if total_p > 0.0 else 1.0
     headroom: Dict[int, float] = {}
     for c in claims:
-        if c.power_kW > 0.0 and xi[c.req_id] > eps_E:
+        if c.power_kW > 0.0:
             denom = factor * c.power_kW * lam
             phi = min(1.0, xi[c.req_id] / denom) if denom > 0.0 else 0.0
             d1 = denom * phi

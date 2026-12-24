@@ -255,9 +255,13 @@ class DAGMOEA:
                     (gen % 97) / 97.0,
                 ], dtype=float)
 
-                # Symmetric late-phase steering applied across all adaptive selectors (Eq. 39)
+                # Symmetric late-phase steering applied across all adaptive selectors (Eq. 39).
+                # When use_op2_guided=False (ablation arm "w/o guided OP2 insertion"), OP2 is
+                # cleanly masked from the active operator pool {OP0, OP1, OP3}.
+                allowed_ops = None if cfg.use_op2_guided else (0, 1, 3)
                 action = self.selector.select_with_steering(
-                    state, eval_frac, late_phase=late_phase, q_steer=cfg.q_steer, rng=self.rng
+                    state, eval_frac, late_phase=late_phase, q_steer=cfg.q_steer,
+                    rng=self.rng, allowed_actions=allowed_ops,
                 )
 
                 # Elite-override trigger (BE/IE -> path_eligible = False, Eq. 42)

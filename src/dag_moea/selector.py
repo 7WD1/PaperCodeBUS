@@ -39,14 +39,31 @@ class SelectorConfig:
     use_path_gate: bool = True
 
 
-def apply_late_steering(probs: np.ndarray, q_steer: float = 0.80) -> np.ndarray:
-    """Eq. (39): redirect q_steer of OP0/OP1 mass equally to OP2/OP3 during late phase."""
+def apply_late_steering(
+    probs: np.ndarray,
+    q_steer: float = 0.80,
+    allowed_actions: Optional[Tuple[int, ...]] = None,
+) -> np.ndarray:
+    """Eq. (39): redirect q_steer of OP0/OP1 mass equally to allowed exploitation ops (OP2/OP3)."""
     out = np.asarray(probs, dtype=float).copy()
-    shift = q_steer * (out[0] + out[1])
-    out[0] *= (1.0 - q_steer)
-    out[1] *= (1.0 - q_steer)
-    out[2] += 0.5 * shift
-    out[3] += 0.5 * shift
+    if allowed_actions is not None:
+        mask = np.zeros(len(out), dtype=bool)
+        mask[list(allowed_actions)] = True
+        out[~mask] = 0.0
+        s0 = out.sum()
+        if s0 > 0:
+            out /= s0
+        else:
+            out[mask] = 1.0 / len(allowed_actions)
+        exploit_ops = [a for a in (2, 3) if a in allowed_actions]
+    else:
+        exploit_ops = [2, 3]
+    if exploit_ops:
+        shift = q_steer * (out[0] + out[1])
+        out[0] *= (1.0 - q_steer)
+        out[1] *= (1.0 - q_steer)
+        for a in exploit_ops:
+            out[a] += shift / len(exploit_ops)
     s = out.sum()
     return out / s if s > 0 else np.full(len(out), 1.0 / len(out))
 
@@ -63,11 +80,30 @@ class BaseOperatorSelector:
         raise NotImplementedError
 
     def select_with_steering(
-        self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
+        self,
+        state: np.ndarray,
+        eval_frac: float,
+        late_phase: bool,
+        q_steer: float,
+        rng: np.random.Generator,
+        allowed_actions: Optional[Tuple[int, ...]] = None,
     ) -> int:
-        base_probs = self.action_probs(state, eval_frac)
+        base_probs = np.asarray(self.action_probs(state, eval_frac), dtype=float).copy()
+        if allowed_actions is not None:
+            mask = np.zeros(len(base_probs), dtype=bool)
+            mask[list(allowed_actions)] = True
+            base_probs[~mask] = 0.0
+            s0 = base_probs.sum()
+            if s0 > 0:
+                base_probs /= s0
+            else:
+                base_probs[mask] = 1.0 / len(allowed_actions)
         self._last_base_probs = base_probs.copy()
-        probs = apply_late_steering(base_probs, q_steer=q_steer) if late_phase else base_probs
+        probs = (
+            apply_late_steering(base_probs, q_steer=q_steer, allowed_actions=allowed_actions)
+            if late_phase
+            else base_probs
+        )
         self._last_steered_probs = probs.copy()
         return int(rng.choice(len(probs), p=probs))
 
@@ -85,8 +121,16 @@ class FixedOP2Selector(BaseOperatorSelector):
         return 2
 
     def select_with_steering(
-        self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
+        self,
+        state: np.ndarray,
+        eval_frac: float,
+        late_phase: bool,
+        q_steer: float,
+        rng: np.random.Generator,
+        allowed_actions: Optional[Tuple[int, ...]] = None,
     ) -> int:
+        if allowed_actions is not None and 2 not in allowed_actions:
+            return super().select_with_steering(state, eval_frac, late_phase, q_steer, rng, allowed_actions)
         self._last_base_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=float)
         self._last_steered_probs = self._last_base_probs.copy()
         return 2  # Fixed OP2 always executes OP2 by definition

@@ -15,6 +15,16 @@ from .allocator import (
     jain_fairness_index,
     priority_key,
 )
+from .city_baselines import (
+    ALNSBaseline,
+    CITY_BASELINE_REGISTRY,
+    DDQNBaseline,
+    GARPBaseline,
+    MOEADBaseline,
+    MOPSOBaseline,
+    NSGA3Baseline,
+    SPEA2SDEBaseline,
+)
 from .evaluator import ChronologicalEvaluator, EvaluationResult
 from .instances import (
     ChargingRequest,
@@ -67,4 +77,12 @@ __all__ = [
     "build_selector",
     "DAGMOEA",
     "DAGMOEAConfig",
+    "NSGA3Baseline",
+    "MOEADBaseline",
+    "SPEA2SDEBaseline",
+    "MOPSOBaseline",
+    "ALNSBaseline",
+    "DDQNBaseline",
+    "GARPBaseline",
+    "CITY_BASELINE_REGISTRY",
 ]

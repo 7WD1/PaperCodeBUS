@@ -179,17 +179,64 @@ def solve_f2_cpsat(
     }
 
 
-def enumerate_cpsat_frontier(inst: ProblemInstance, n_slices: int = 5, time_limit_s: float = 30.0) -> List[Dict[str, object]]:
-    """Epsilon-constraint CP-SAT frontier sweep for small instances (K <= 24, Section 5.6.2)."""
+def enumerate_cpsat_frontier(
+    inst: ProblemInstance,
+    max_points: int = 25,
+    time_limit_s: float = 30.0,
+    eps_step_kWh: Optional[float] = None,
+) -> List[Dict[str, object]]:
+    """Adaptive epsilon-constraint CP-SAT (f_2, f_3) Pareto frontier enumeration (K <= 24, Sec. 5.6.2).
+
+    Starts from the minimum-unserved-energy (maximum-delivery) anchor point and iteratively
+    tightens the f_3 upper bound strictly below each discovered solution's realized f_3 until
+    zero delivery or infeasibility, returning only distinct nondominated (f_2, f_3) frontier points.
+    """
     base = solve_f2_cpsat(inst, time_limit_s=time_limit_s)
     if base.get("status") == "ORTOOLS_NOT_INSTALLED" or base.get("f2_unserved_kWh") is None:
         return [base]
     total_dem = sum(r.demand_kWh for r in inst.requests if r.is_anchored)
-    max_deliv = max(0.0, total_dem - float(base["f2_unserved_kWh"]))
-    max_deg = inst.c_deg * (max_deliv / inst.eta_v)
-    points: List[Dict[str, object]] = [base]
-    for frac in np.linspace(0.25, 0.90, max(1, n_slices - 1)):
-        pt = solve_f2_cpsat(inst, time_limit_s=time_limit_s, f3_upper_bound=float(frac * max_deg))
-        if pt.get("f2_unserved_kWh") is not None:
-            points.append(pt)
-    return points
+    c_per_kwh = inst.c_deg / max(inst.eta_v, 1e-9)
+
+    def _annotate(pt: Dict[str, object]) -> Dict[str, object]:
+        deliv = max(0.0, total_dem - float(pt["f2_unserved_kWh"]))
+        out = dict(pt)
+        out["delivered_kWh"] = round(deliv, 6)
+        out["f3_deg_cost"] = round(c_per_kwh * deliv, 6)
+        return out
+
+    first = _annotate(base)
+    max_deliv = float(first["delivered_kWh"])
+    step_kwh = eps_step_kWh if eps_step_kWh is not None else max(1.0, max_deliv / max(max_points - 1, 1))
+    frontier: List[Dict[str, object]] = [first]
+    cur_f3 = float(first["f3_deg_cost"])
+
+    for _ in range(max_points - 1):
+        next_ub = cur_f3 - c_per_kwh * step_kwh
+        if next_ub < -1e-6:
+            break
+        pt = solve_f2_cpsat(inst, time_limit_s=time_limit_s, f3_upper_bound=max(0.0, next_ub))
+        if pt.get("f2_unserved_kWh") is None:
+            break
+        ann = _annotate(pt)
+        if abs(float(ann["f2_unserved_kWh"]) - float(frontier[-1]["f2_unserved_kWh"])) > 1e-6:
+            frontier.append(ann)
+        cur_f3 = min(next_ub, float(ann["f3_deg_cost"]))
+        if cur_f3 <= 1e-6:
+            break
+
+    # Ensure zero-delivery extreme point (f_3 = 0, f_2 = total_dem) is included
+    if float(frontier[-1]["f3_deg_cost"]) > 1e-6:
+        zero_pt = solve_f2_cpsat(inst, time_limit_s=time_limit_s, f3_upper_bound=0.0)
+        if zero_pt.get("f2_unserved_kWh") is not None:
+            frontier.append(_annotate(zero_pt))
+
+    # Filter strictly nondominated (f_2, f_3) points sorted by ascending f_2
+    frontier.sort(key=lambda d: (float(d["f2_unserved_kWh"]), float(d["f3_deg_cost"])))
+    nd: List[Dict[str, object]] = []
+    best_f3 = float("inf")
+    for pt in frontier:
+        f3_val = float(pt["f3_deg_cost"])
+        if f3_val < best_f3 - 1e-6:
+            nd.append(pt)
+            best_f3 = f3_val
+    return nd

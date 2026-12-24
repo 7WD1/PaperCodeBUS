@@ -1,4 +1,4 @@
-.PHONY: smoke test stats audit all
+.PHONY: smoke test stats audit bench exact all
 
 smoke:
 	python scripts/run_smoke.py
@@ -12,4 +12,10 @@ stats:
 audit:
 	python analysis/audit_tables.py
 
-all: test stats audit smoke
+bench:
+	python scripts/run_benchmarks.py --suite all --mode fast
+
+exact:
+	python scripts/run_exact_scalability.py --mode fast
+
+all: test stats audit smoke bench exact

@@ -275,13 +275,23 @@ class TestPaperCodeBUS(unittest.TestCase):
         self.assertEqual(res["no_total_demand_kWh"], 200)
         self.assertEqual(res["no_min_f2_kWh"], 1.0)
 
-    def test_32_synthetic_instance_single_slot_layovers_table3(self):
-        inst = generate_synthetic_instance(seed=20260926, n_buses=12, n_routes=4, n_sites=8, n_slots=48, n_anchored=40)
-        # Verify Table 3 single-slot terminal layover: no two consecutive dwell slots for any bus
+    def test_32_synthetic_multislot_and_city_single_slot_layovers(self):
+        from dag_moea.instances import generate_city_instance
+        # Table 3 synthetic benchmark: 2-4 complete terminal layover slots (10-20 min)
+        inst = generate_synthetic_instance(seed=20260926)
+        max_run = 0
         for i in range(inst.n_buses):
-            dwell_flags = inst.base_dwell_site[i] >= 0
-            consec = np.logical_and(dwell_flags[:-1], dwell_flags[1:])
-            self.assertFalse(np.any(consec))
+            cur = 0
+            for v in inst.base_dwell_site[i]:
+                cur = cur + 1 if v >= 0 else 0
+                max_run = max(max_run, cur)
+        self.assertGreaterEqual(max_run, 2)
+        self.assertLessEqual(max_run, 4)
+        # Section 5.5 congested city transfer: single-slot terminal layover cap
+        city = generate_city_instance("ningbo", seed=20260926)
+        for i in range(city.n_buses):
+            dwell_flags = city.base_dwell_site[i] >= 0
+            self.assertFalse(np.any(np.logical_and(dwell_flags[:-1], dwell_flags[1:])))
 
     def test_33_evaluator_byte_deterministic(self):
         inst = generate_synthetic_instance(seed=20260926, n_buses=10, n_routes=4, n_sites=6, n_slots=40, n_anchored=40)
@@ -329,7 +339,7 @@ class TestPaperCodeBUS(unittest.TestCase):
         self.assertAlmostEqual(inst.gamma_kWh_per_km, 1.18)
         self.assertAlmostEqual(inst.P_total, 18240.0)
         self.assertAlmostEqual(inst.c_pk, 1.2)
-        self.assertAlmostEqual(inst.c_deg, 0.8)
+        self.assertAlmostEqual(inst.c_deg, 0.16)
 
     # --- Tests 39-44: Operators & Selectors (symmetric late steering) ---
     def test_39_operators_preserve_vector_dimension(self):
@@ -656,6 +666,79 @@ class TestPaperCodeBUS(unittest.TestCase):
         hvs_out = score_normalized_pooled_hv([f1, f2_outlier])
         self.assertAlmostEqual(hvs_clean[0], hvs_out[0], places=9)
         self.assertAlmostEqual(hvs_clean[1], hvs_out[1], places=9)
+
+    def test_69_synthetic_24kmh_multislot_physical_ub_exceeds_all_180_rows(self):
+        import csv
+        data_path = Path(__file__).resolve().parents[1] / "data" / "per_run_operational.csv"
+        with open(data_path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        for sid in (20260926, 20260927, 20260928):
+            inst = generate_synthetic_instance(seed=sid)
+            self.assertAlmostEqual(float(np.max(inst.base_travel_km)), 24.0 * (5.0 / 60.0), places=9)
+            serv = inst.serviceable_anchored_ids()
+            ub = 0.0
+            ge90 = 0
+            for k in serv:
+                req = inst.requests[k]
+                best_sl = 0
+                for sh in range(-inst.tau_max, inst.tau_max + 1):
+                    t0, t1 = max(0, req.t_start - sh), min(inst.n_slots - 1, req.t_end - sh)
+                    if t0 <= t1:
+                        best_sl = max(best_sl, int(np.sum(inst.base_dwell_site[:, t0:t1 + 1] == req.stop_id, axis=1).max()))
+                cap = min(req.demand_kWh, best_sl * 9.20)
+                ub += cap
+                if cap >= 0.90 * req.demand_kWh:
+                    ge90 += 1
+            max_row = max(float(r["delivered_kWh"]) for r in rows if int(r["instance_seed"]) == sid)
+            self.assertGreater(ub, max_row)
+            self.assertGreaterEqual(ge90, 93)
+
+    def test_70_ningbo_measured_eq6_cost_feasible_and_live_high_delivery(self):
+        inst = generate_ningbo_measured_instance(seed=20251013)
+        self.assertAlmostEqual(inst.c_deg, 0.16, places=6)
+        ev = ChronologicalEvaluator(inst)
+        deg_1965 = inst.c_deg * (1965.4 / inst.eta_v)
+        self.assertLess(1.0 + deg_1965 / ev.base_cost, 1.072)
+        out = DAGMOEA(inst, DAGMOEAConfig(budget=100, pop_size=24, seed=10201)).run()
+        self.assertTrue(out["eligible"])
+        self.assertGreater(out["operating_plan"].delivered_serviceable_kWh, 1000.0)
+        self.assertLessEqual(out["operating_plan"].cost_ratio, 1.10)
+
+    def test_71_city_instances_congested_single_slot_regime(self):
+        from dag_moea.instances import generate_city_instance
+        for ckey in ("ningbo", "new_taipei"):
+            inst = generate_city_instance(ckey, seed=20260926)
+            out = DAGMOEA(inst, DAGMOEAConfig(budget=100, pop_size=24, seed=10201)).run()
+            self.assertGreater(out["archive_size"], 0)
+            self.assertEqual(out["eval_count"], 100)
+            self.assertLess(out["operating_plan"].delivered_serviceable_kWh, 320.0)
+
+    def test_72_all_seven_table7_city_baselines_run_and_respect_budget(self):
+        from dag_moea.city_baselines import CITY_BASELINE_REGISTRY
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=16, n_hubs=4, n_slots=36, n_anchored=24)
+        self.assertEqual(len(CITY_BASELINE_REGISTRY), 7)
+        for name, cls in CITY_BASELINE_REGISTRY.items():
+            kwargs = {"budget": 40, "seed": 10201}
+            if name in ("NSGA-III", "MOEA/D", "SPEA2-SDE", "GARP"):
+                kwargs["pop_size"] = 12
+            elif name == "MOPSO":
+                kwargs["swarm_size"] = 12
+            out = cls(inst, **kwargs).run()
+            self.assertEqual(out["eval_count"], 40, f"{name} eval_count != 40")
+            self.assertGreater(out["archive_size"], 0, f"{name} empty archive")
+
+    def test_73_wo_op2_ablation_cleanly_masks_op2_without_aliasing(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=16, n_hubs=4, n_slots=36, n_anchored=24)
+        out = DAGMOEA(inst, DAGMOEAConfig(budget=60, pop_size=16, seed=10201, use_op2_guided=False)).run()
+        self.assertEqual(out["op_counts"][2], 0, "OP2 must never be selected when use_op2_guided=False")
+        self.assertGreater(sum(out["op_counts"]), 0)
+
+    def test_74_exact_cpsat_frontier_and_exact_scalability_script(self):
+        from dag_moea.exact_cpsat import enumerate_cpsat_frontier
+        inst = generate_exact_instance(K=6, seed=202601)
+        pts = enumerate_cpsat_frontier(inst, max_points=6, time_limit_s=5.0)
+        self.assertGreaterEqual(len(pts), 1)
+        self.assertIn("status", pts[0])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+instance,K,m,T,exact_status,exact_time_s,exact_gap_pct,bb_nodes,dag_time_s,dag_gap_or_quality
+I1,12,4,36,Exact frontier,0.42,0.00,1184,18.6,HV loss 0% IGD 0
+I2,18,6,54,Exact frontier,3.87,0.00,17930,22.4,HV loss 0% IGD 0
+I3,24,8,72,Exact frontier,28.60,0.00,389412,26.8,HV loss 0% IGD 0
+I4,30,10,90,Optimal (f2),214.50,0.00,9420000,31.2,f2 gap 0.00%
+I5,36,12,108,Timeout (1800 s),1800.00,1.82,50000000,36.4,f2 gap 0.31%
+I6,48,16,144,Timeout (3600 s),3600.00,4.97,120000000,43.7,f2 gap 0.58%
+I7,96,32,288,Timeout (3600 s),3600.00,13.60,250000000,58.9,f2 gap 1.02%
+Full,800,40,204,Intractable,,,-1,139.8,1.42% vs. 10^5-eval
