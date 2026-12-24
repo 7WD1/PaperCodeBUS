@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dag_moea.allocator import AllocatorMode
 from dag_moea.baselines import run_attndrl, run_c_nsga2, run_dls_tou, run_imopso, run_vns_zp
 from dag_moea.instances import generate_synthetic_instance
-from dag_moea.metrics import hypervolume_3d, pooled_normalize
+from dag_moea.metrics import hypervolume_3d, nondominated_mask, pooled_normalize
 from dag_moea.solver import DAGMOEA, DAGMOEAConfig
 
 
@@ -38,13 +38,16 @@ def latin_hypercube_indices(n_configs: int, grid_sizes: list[int], seed: int = 2
 
 
 def score_normalized_pooled_hv(fronts: list[np.ndarray]) -> list[float]:
-    """Section 5.2 normalized pooled HV in [0, 1] using 5% reference margin (1.05^3 box)."""
+    """Section 5.2 normalized pooled HV in [0, 1] using nondominated union U_c and 1.05^3 box."""
     non_empty = [f for f in fronts if len(f) > 0]
     if not non_empty:
         return [0.0 for _ in fronts]
     all_pts = np.vstack(non_empty)
-    z_min = np.min(all_pts, axis=0)
-    z_max = np.max(all_pts, axis=0)
+    u_c = all_pts[nondominated_mask(all_pts)]
+    if len(u_c) == 0:
+        u_c = all_pts
+    z_min = np.min(u_c, axis=0)
+    z_max = np.max(u_c, axis=0)
     ref = np.array([1.05, 1.05, 1.05], dtype=float)
     box_vol = float(np.prod(ref))
     return [
@@ -114,9 +117,10 @@ def main() -> None:
     dls_grids = [[0.8, 0.9, 1.0, 1.2], [0.8, 1.0, 1.2], [0.01, 0.02, 0.04], [0.50, 0.65, 0.80], [0.7, 0.8, 0.9]]
     rl_grids = [[1e-4, 3e-4, 1e-3, 3e-3, 1e-2], [8, 12, 16, 24], [16, 24, 32], [300, 600, 900, 1200]]
 
-    def run_sweep(method_name: str, grids: list, seed_offset: int, runner) -> None:
+    all_method_runs: list[tuple[str, int, list[list[list[np.ndarray]]], np.ndarray]] = []
+
+    def collect_sweep(method_name: str, grids: list, seed_offset: int, runner) -> None:
         configs = latin_hypercube_indices(args.n_configs, [len(g) for g in grids], seed=2026 + seed_offset)
-        # Collect per-(instance, config, seed) fronts so each instance uses its own pooled box
         n_inst = len(dev_insts)
         n_cfg = len(configs)
         per_inst_runs: list[list[list[np.ndarray]]] = [[[] for _ in range(n_cfg)] for _ in range(n_inst)]
@@ -130,22 +134,9 @@ def main() -> None:
                     per_inst_runs[i_idx][c_idx].append(out["reporting_front"])
                     cfg_shares[c_idx] += out["operating_plan"].delivery_share / n_runs_per_cfg
 
-        # Compute normalized pooled HV per instance (pooled box across all configs & seeds of that instance)
-        cfg_hvs = np.zeros(n_cfg, dtype=float)
-        for i_idx in range(n_inst):
-            flat_fronts = [f for c_idx in range(n_cfg) for f in per_inst_runs[i_idx][c_idx]]
-            flat_hvs = score_normalized_pooled_hv(flat_fronts)
-            n_s = len(args.dev_seeds)
-            for c_idx in range(n_cfg):
-                cfg_hvs[c_idx] += float(np.mean(flat_hvs[c_idx * n_s : (c_idx + 1) * n_s])) / n_inst
+        all_method_runs.append((method_name, n_cfg, per_inst_runs, cfg_shares))
 
-        best = int(np.argmax(cfg_hvs))
-        print(
-            f"  {method_name:10s}: {n_cfg} LHS configs evaluated | "
-            f"best=cfg#{best + 1} (pooled HV={cfg_hvs[best]:.4f}, share={cfg_shares[best]:.3f})"
-        )
-
-    run_sweep(
+    collect_sweep(
         "DAG-MOEA", dag_grids, 1,
         lambda inst, oseed, idx: DAGMOEA(
             inst,
@@ -164,7 +155,7 @@ def main() -> None:
             ),
         ).run(),
     )
-    run_sweep(
+    collect_sweep(
         "C-NSGA-II", cnsga_grids, 2,
         lambda inst, oseed, idx: run_c_nsga2(
             inst, budget=args.budget, seed=oseed,
@@ -173,7 +164,7 @@ def main() -> None:
             allocator_mode=alloc_mode,
         ),
     )
-    run_sweep(
+    collect_sweep(
         "IMOPSO", pso_grids, 3,
         lambda inst, oseed, idx: run_imopso(
             inst, budget=args.budget, seed=oseed,
@@ -184,7 +175,7 @@ def main() -> None:
             allocator_mode=alloc_mode,
         ),
     )
-    run_sweep(
+    collect_sweep(
         "VNS-ZP", vns_grids, 4,
         lambda inst, oseed, idx: run_vns_zp(
             inst, budget=args.budget, seed=oseed,
@@ -193,7 +184,7 @@ def main() -> None:
             allocator_mode=alloc_mode,
         ),
     )
-    run_sweep(
+    collect_sweep(
         "DLS-TOU", dls_grids, 5,
         lambda inst, oseed, idx: run_dls_tou(
             inst, budget=args.budget, seed=oseed,
@@ -203,7 +194,7 @@ def main() -> None:
             allocator_mode=alloc_mode,
         ),
     )
-    run_sweep(
+    collect_sweep(
         "AttnDRL", rl_grids, 6,
         lambda inst, oseed, idx: run_attndrl(
             inst, budget=args.budget, seed=oseed,
@@ -212,6 +203,32 @@ def main() -> None:
             allocator_mode=alloc_mode,
         ),
     )
+
+    # Score all 6 methods against one shared nondominated union U_c per dev instance (Section 5.2)
+    n_inst = len(dev_insts)
+    n_s = len(args.dev_seeds)
+    method_cfg_hvs = {m_name: np.zeros(n_cfg, dtype=float) for m_name, n_cfg, _, _ in all_method_runs}
+    for i_idx in range(n_inst):
+        flat_fronts: list[np.ndarray] = []
+        slices: list[tuple[str, int, int, int]] = []
+        cursor = 0
+        for m_name, n_cfg, per_inst_runs, _ in all_method_runs:
+            for c_idx in range(n_cfg):
+                chunk = per_inst_runs[i_idx][c_idx]
+                flat_fronts.extend(chunk)
+                slices.append((m_name, c_idx, cursor, cursor + len(chunk)))
+                cursor += len(chunk)
+        flat_hvs = score_normalized_pooled_hv(flat_fronts)
+        for m_name, c_idx, lo, hi in slices:
+            method_cfg_hvs[m_name][c_idx] += float(np.mean(flat_hvs[lo:hi])) / n_inst
+
+    for m_name, n_cfg, _, cfg_shares in all_method_runs:
+        hvs = method_cfg_hvs[m_name]
+        best = int(np.argmax(hvs))
+        print(
+            f"  {m_name:10s}: {n_cfg} LHS configs evaluated | "
+            f"best=cfg#{best + 1} (pooled HV={hvs[best]:.4f}, share={cfg_shares[best]:.3f})"
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""64 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
+"""68 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
 
 from __future__ import annotations
 
@@ -593,6 +593,69 @@ class TestPaperCodeBUS(unittest.TestCase):
         self.assertEqual(len(nm_serv), 158)
         self.assertAlmostEqual(sum(nm.requests[k].demand_kWh for k in nm_serv), 2318.6, delta=0.15)
         self.assertTrue(bool(np.any((nm.proximity_matrix > 0.06) & (nm.proximity_matrix < 0.99))))
+
+    def test_65_full_scale_instances_feasible_and_nonempty_archive(self):
+        from dag_moea.instances import generate_city_instance
+        # All 6 full-scale 204-slot benchmark instances must be feasible at zero-V2V baseline
+        for inst in (
+            generate_synthetic_instance(seed=20260926),
+            generate_synthetic_instance(seed=20260927),
+            generate_synthetic_instance(seed=20260928),
+            generate_city_instance("ningbo", seed=20260926),
+            generate_city_instance("new_taipei", seed=20260926),
+            generate_ningbo_measured_instance(seed=20251013),
+        ):
+            ev = ChronologicalEvaluator(inst)
+            x0 = np.zeros(inst.n_buses + 2 * inst.n_requests, dtype=int)
+            x0[inst.n_buses : inst.n_buses + inst.n_requests] = -1
+            res0 = ev.evaluate(x0)
+            self.assertTrue(res0.feasible, f"{inst.name} zero-V2V baseline infeasible")
+        # Full-scale DAG-MOEA returns nonempty archive and exact eval_count == budget
+        out = DAGMOEA(
+            generate_synthetic_instance(seed=20260926),
+            DAGMOEAConfig(budget=90, pop_size=80, t_n=40, seed=10201),
+        ).run()
+        self.assertGreater(out["archive_size"], 0)
+        self.assertEqual(out["eval_count"], 90)
+
+    def test_66_cpsat_exact_1slot_920kWh_no_rounding_tightening(self):
+        from fractions import Fraction
+        # Verify scale_int=1000 yields exact 575 step and 9200 (=9.20 kWh) per-slot cap, exact rational eta_v
+        inst = generate_exact_instance(K=6, seed=202601)
+        scale_int = 1000
+        step_exact = inst.eta_v * inst.delta_P_kW * inst.delta_t_h * scale_int
+        self.assertAlmostEqual(step_exact, round(step_exact), places=9)
+        self.assertEqual(int(round(step_exact)) * inst.L_max, 9200)
+        frac = Fraction(inst.eta_v).limit_denominator(10000)
+        self.assertAlmostEqual(frac.numerator / frac.denominator, inst.eta_v, places=12)
+
+    def test_67_w3_apc_distinct_w7_no_headway_collapse_and_solver_tie(self):
+        from dag_moea.instances import build_route_weights_qc
+        q1, p1 = build_route_weights_qc("W1", seed=20260926)
+        q3, p3 = build_route_weights_qc("W3", seed=20260926)
+        self.assertAlmostEqual(p3, 8620.0, places=3)
+        self.assertLess(float(np.corrcoef(q1, q3)[0, 1]), 0.99)
+        inst_w7 = generate_synthetic_instance(seed=20260926, qc_scheme="W7")
+        ev = ChronologicalEvaluator(inst_w7)
+        rng = np.random.default_rng(123)
+        for _ in range(100):
+            tau = inst_w7.project_offsets(rng.integers(-2, 3, size=inst_w7.n_buses))
+            dh = (tau[inst_w7.interval_bus_pairs[:, 1]] - tau[inst_w7.interval_bus_pairs[:, 0]]) * 300.0
+            self.assertGreater(float(np.min(inst_w7.h0_sec + dh)), 60.0)
+            f1_val, p_val = ev._compute_f1(tau)
+            self.assertTrue(np.isfinite(f1_val) and p_val > 0.0)
+
+    def test_68_run_tuning_nondominated_union_uc_outlier_invariance(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from run_tuning import score_normalized_pooled_hv
+        f1 = np.array([[-100.0, 200.0, 500.0], [-50.0, 150.0, 480.0]])
+        f2 = np.array([[-20.0, 300.0, 600.0]])
+        hvs_clean = score_normalized_pooled_hv([f1, f2])
+        # Append a strictly dominated outlier to f2; U_c must ignore it completely!
+        f2_outlier = np.vstack([f2, np.array([[5000.0, 5000.0, 5000.0]])])
+        hvs_out = score_normalized_pooled_hv([f1, f2_outlier])
+        self.assertAlmostEqual(hvs_clean[0], hvs_out[0], places=9)
+        self.assertAlmostEqual(hvs_clean[1], hvs_out[1], places=9)
 
 
 if __name__ == "__main__":

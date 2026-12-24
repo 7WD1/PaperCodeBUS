@@ -248,6 +248,17 @@ def main() -> None:
         check(abs(w_arr.std(ddof=1) - float(op_map[m]["wait_all_sd"])) < 0.06, f"{m} raw wait SD mismatch")
         check(abs(c_arr.mean() - float(op_map[m]["cost_all"])) < 0.0006, f"{m} raw cost mean mismatch")
         check(abs(c_arr.std(ddof=1) - float(op_map[m]["cost_all_sd"])) < 0.0006, f"{m} raw cost SD mismatch")
+        # Verify Table 15 eligible-only and fallback-only subgroup means directly from raw rows
+        sh_arr = np.array([float(r["delivery_share"]) for r in m_rows])
+        elig_mask = e_arr == 1
+        fb_mask = e_arr == 0
+        check(abs(sh_arr[elig_mask].mean() - float(op_map[m]["share_elig"])) < 0.0006, f"{m} raw elig share mismatch")
+        check(abs(w_arr[elig_mask].mean() - float(op_map[m]["wait_elig_s"])) < 0.06, f"{m} raw elig wait mismatch")
+        check(abs(c_arr[elig_mask].mean() - float(op_map[m]["cost_elig"])) < 0.0006, f"{m} raw elig cost mismatch")
+        if int(np.sum(fb_mask)) > 0:
+            check(abs(sh_arr[fb_mask].mean() - float(op_map[m]["share_fb"])) < 0.0006, f"{m} raw fb share mismatch")
+            check(abs(w_arr[fb_mask].mean() - float(op_map[m]["wait_fb_s"])) < 0.06, f"{m} raw fb wait mismatch")
+            check(abs(c_arr[fb_mask].mean() - float(op_map[m]["cost_fb"])) < 0.0006, f"{m} raw fb cost mismatch")
         # Verify eligibility constraint parity on every single row
         for row in m_rows:
             if int(row["eligible"]) == 1:

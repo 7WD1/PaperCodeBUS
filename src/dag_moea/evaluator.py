@@ -151,8 +151,9 @@ class ChronologicalEvaluator:
         late = inst.interval_bus_pairs[:, 1]
         dh = (tau[late] - tau[early]) * slot_sec
         h_new = np.maximum(60.0, inst.h0_sec + dh)
+        dh_eff = h_new - inst.h0_sec
         q_real = inst.q_c * np.power(h_new / inst.h0_sec, inst.elastic_epsilon)
-        f1 = float(np.sum(q_real * 0.5 * dh))
+        f1 = float(np.sum(q_real * 0.5 * dh_eff))
         return f1, float(np.sum(q_real))
 
     def _evaluate_raw(self, x: np.ndarray, base_cost_override: Optional[float] = None) -> EvaluationResult:

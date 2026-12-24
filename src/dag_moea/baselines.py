@@ -429,8 +429,18 @@ def run_dls_tou(
                 lvl = int(np.clip(np.ceil(r.demand_kWh / max(inst.delta_P_kW * inst.eta_v * inst.delta_t_h * len(slots), 1e-6)), 1, inst.L_max))
                 labels.append((score, float(len(slots)), i, lvl))
             if labels:
-                labels.sort(key=lambda t: (t[0], -t[1]))
-                top = labels[:min(3, len(labels))]
+                # Extract 2D nondominated labels minimizing (score, -n_slots) per Table 6
+                nd_labels = []
+                for idx_a, (sc_a, sl_a, i_a, lvl_a) in enumerate(labels):
+                    is_dom = False
+                    for idx_b, (sc_b, sl_b, _, _) in enumerate(labels):
+                        if idx_a != idx_b and sc_b <= sc_a + 1e-12 and sl_b >= sl_a - 1e-12 and (sc_b < sc_a - 1e-12 or sl_b > sl_a + 1e-12):
+                            is_dom = True
+                            break
+                    if not is_dom:
+                        nd_labels.append((sc_a, sl_a, i_a, lvl_a))
+                nd_labels.sort(key=lambda t: (t[0], -t[1]))
+                top = nd_labels[:min(3, len(nd_labels))]
                 chosen = top[int(rng.integers(0, len(top)))]
                 a[r.req_id] = chosen[2]
                 p[r.req_id] = chosen[3]

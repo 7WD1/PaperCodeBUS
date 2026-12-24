@@ -11,6 +11,7 @@ Implements Section 3.6 (Theorem 2, Corollary 1), Section 5.6.2 (Table 22), and A
 
 from __future__ import annotations
 
+from fractions import Fraction
 from itertools import combinations
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -67,7 +68,7 @@ def verify_theorem2_m2_example() -> Dict[str, object]:
 def solve_f2_cpsat(
     inst: ProblemInstance,
     time_limit_s: float = 60.0,
-    scale_int: int = 100,
+    scale_int: int = 1000,
     f3_upper_bound: Optional[float] = None,
 ) -> Dict[str, object]:
     """Multi-slot exact CP-SAT model minimizing unserved energy f_2 (Eqs. 5, 7, 9, 10).
@@ -94,6 +95,7 @@ def solve_f2_cpsat(
     T = inst.n_slots
     anchored = [r for r in inst.requests if r.is_anchored]
     usable_int = int(round((inst.s0 - inst.s_min) * inst.B_kWh * scale_int))
+    # Exact integer power step at scale_int=1000 (0.92 * 7.5 * 5/60 * 1000 = 575 exact; 575*16 = 9200 = 9.20 kWh)
     step_deliv_int = int(round(inst.eta_v * inst.delta_P_kW * inst.delta_t_h * scale_int))
     max_slot_deliv_int = step_deliv_int * inst.L_max
     site_cap_deliv_int = int(round(inst.eta_v * inst.P_site_cap_kW * inst.delta_t_h * scale_int))
@@ -142,12 +144,12 @@ def solve_f2_cpsat(
             if terms:
                 model.Add(sum(terms) <= site_cap_deliv_int)
 
-    # Eq. (7): giver-side bus energy drain <= usable battery energy
-    inv_eta_scaled = int(round((1.0 / inst.eta_v) * 1000))
+    # Eq. (7): exact rational giver-side bus energy drain <= usable battery energy (no rounding tightening)
+    eta_frac = Fraction(inst.eta_v).limit_denominator(10000)
     for i in range(m):
         bus_d = [d[(r.req_id, i, t)] for r in anchored for t in range(r.t_start, r.t_end + 1) if (r.req_id, i, t) in d]
         if bus_d:
-            model.Add(sum(bus_d) * inv_eta_scaled <= usable_int * 1000)
+            model.Add(sum(bus_d) * eta_frac.denominator <= usable_int * eta_frac.numerator)
 
     total_deliv_expr = sum(d.values()) if d else 0
     if f3_upper_bound is not None and inst.c_deg > 0:

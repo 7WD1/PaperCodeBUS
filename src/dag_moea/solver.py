@@ -311,12 +311,15 @@ class DAGMOEA:
 
                     # Bounded ordered neighborhood replacement (Eq. 27)
                     for j in nbrs[i]:
+                        g_old_j = float(g_stored[j])
                         g_new = scalarize_tchebycheff(res.objectives, W[j], z_g, s_g, bool(is_bd[j]), signed=cfg.signed_tcheb)
-                        if g_new <= g_stored[j]:
+                        if g_new <= g_old_j:
                             pop_x[j] = child.copy()
                             pop_res[j] = res
                             g_stored[j] = g_new
-                            stagnation[j] = 0
+                            # Section 4.2.1: only strict improvement resets stagnation (never ties; active i handled below)
+                            if int(j) != i and g_new < g_old_j - 1e-12:
+                                stagnation[j] = 0
                             n_rep += 1
                             if n_rep >= cfg.r_nbr:
                                 break
@@ -341,7 +344,7 @@ class DAGMOEA:
                 self.selector.observe(state, action, reward, path_eligible=path_eligible)
 
             # Periodic SVD recentering (Eqs. 28-32) and archive-seeded restarts (redirected + most-stagnated)
-            hv_gate = (gen == cfg.g_rst) or (hv_rel_gain < 0.002)
+            hv_gate = (gen == cfg.g_rst) or (hv_rel_gain <= 0.002)
             if (gen % cfg.g_rst == 0) and hv_gate and len(archive) >= 8:
                 chosen_rc: List[int] = []
                 if cfg.use_adaptive_dirs:
@@ -377,12 +380,15 @@ class DAGMOEA:
                         pop_res[int(j)] = rst_res
                         stagnation[int(j)] = 0
 
-        # Final-phase KPI verification candidate (Eq. 45) + S6 relocation (Algorithm 3) + reserved call
-        if kpi_buffer and self.evaluator.eval_count < E:
-            kpis = np.array([e.res.kpi_vector for e in kpi_buffer], dtype=float)
-            scales = np.maximum(np.max(np.abs(kpis), axis=0), 1e-9)
-            scores = np.mean(kpis / scales, axis=1)
-            x_ver = kpi_buffer[int(np.argmin(scores))].x
+        # Final-phase KPI verification candidate (Eq. 45) + S6 relocation (Algorithm 3) + reserved call (Eq. 19)
+        if self.evaluator.eval_count < E:
+            if kpi_buffer:
+                kpis = np.array([e.res.kpi_vector for e in kpi_buffer], dtype=float)
+                scales = np.maximum(np.max(np.abs(kpis), axis=0), 1e-9)
+                scores = np.mean(kpis / scales, axis=1)
+                x_ver = kpi_buffer[int(np.argmin(scores))].x
+            else:
+                x_ver = pop_x[0]
             x_rel = s6_relocation_screen(x_ver, self.inst, rng=self.rng)
             ver_res = self.evaluator.evaluate(x_rel)
             if ver_res.feasible:
