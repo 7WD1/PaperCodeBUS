@@ -50,10 +50,9 @@ def init_greedy(inst: ProblemInstance, rng: np.random.Generator) -> np.ndarray:
         if best_i >= 0 and best_slots:
             a[r.req_id] = best_i
             m_ki = len(best_slots)
-            lvl = int(np.clip(
-                np.ceil(r.demand_kWh / max(inst.delta_P_kW * inst.eta_v * inst.delta_t_h * m_ki, 1e-9)),
-                1, inst.L_max,
-            ))
+            # Section 4.1 preset power levels (w_g = 5 -> tight: 14, wide: 11)
+            win_w = r.t_end - r.t_start + 1
+            lvl = min(inst.L_max, 14 if win_w <= 5 else 11)
             p[r.req_id] = lvl
             rem_allow[best_i] = max(0.0, rem_allow[best_i] - min(r.demand_kWh / inst.eta_v, inst.power_from_level(lvl) * inst.delta_t_h * m_ki))
             for t in best_slots:
@@ -343,19 +342,24 @@ def s6_relocation_screen(
         for g, r in sorted(bus_reqs[bi], key=lambda pair: (pair[1].demand_kWh, pair[1].req_id)):
             if loads[bi] <= caps[bi]:
                 break
-            receivers: List[int] = []
+            receivers: List[Tuple[int, float]] = []
+            pwr_kw = inst.power_from_level(int(out[n_b + K + r.req_id]))
             for j in range(n_b):
                 if j == bi:
                     continue
-                if len(_eligible_slots(dwell, inst, j, r.req_id)) == 0:
+                slots_j = _eligible_slots(dwell, inst, j, r.req_id)
+                if len(slots_j) == 0:
                     continue
-                if loads[j] + g <= headroom_band * caps[j]:
-                    receivers.append(j)
+                # Recompute receiver-side energy load g_j using receiver j's eligible contact slots
+                g_j = min(pwr_kw * inst.delta_t_h * len(slots_j), r.demand_kWh / inst.eta_v)
+                if loads[j] + g_j <= headroom_band * caps[j]:
+                    receivers.append((j, g_j))
                     if len(receivers) >= max_receivers:
                         break
             if receivers:
-                chosen_j = int(local_rng.choice(receivers))
+                pick = int(local_rng.integers(0, len(receivers)))
+                chosen_j, chosen_g = receivers[pick]
                 out[n_b + r.req_id] = chosen_j
                 loads[bi] -= g
-                loads[chosen_j] += g
+                loads[chosen_j] += chosen_g
     return out

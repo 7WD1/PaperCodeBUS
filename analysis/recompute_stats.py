@@ -1,10 +1,11 @@
-"""Exact statistical verification from released block-level CSV tables (Tables 8-10, 13, A.1).
+"""Exact statistical verification from released block-level CSV tables (Tables 8-13 & A.1).
 
-Recomputes from `data/block_means.csv`, `data/ablation_blocks.csv`, and `data/selector_blocks.csv`:
+Recomputes from `data/block_means.csv`, `data/ablation_blocks.csv`, `data/allocator_blocks.csv`,
+`data/scalar_blocks.csv`, and `data/selector_blocks.csv`:
 - Block means and sample SDs (ddof=1)
 - Paired differences, two-sided 95% t-confidence intervals (df=9), and block ranges
 - Exact 2^10 = 1,024 permutation Wilcoxon-Pratt signed-rank statistic W+ and raw p-values
-- Holm-Bonferroni adjusted p-values (5 main baselines, 6 ablation arms, 7 selector comparisons)
+- Holm-Bonferroni adjusted p-values (main, ablation, allocator, scalarization & selector tables)
 - Paired Cohen's d_z = mean(diff) / sd(diff)
 """
 

@@ -127,10 +127,11 @@ def run_c_nsga2(
     k_clusters: int = 5,
     uniform_share: float = 0.40,
     late_trigger_rem: float = 0.30,
+    allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
 ) -> Dict[str, object]:
     """C-NSGA-II (Zhang et al., 2026) — exact Table 6 configuration."""
     rng = np.random.default_rng(seed)
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
+    ev = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
     n_init = min(pop_size, max(6, budget // 3))
     pop: List[ArchiveEntry] = []
     archive: List[ArchiveEntry] = []
@@ -203,10 +204,11 @@ def run_imopso(
     c1: float = 1.6,
     c2: float = 1.6,
     insertion_rate: float = 0.25,
+    allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
 ) -> Dict[str, object]:
     """IMOPSO (Wang et al., 2026) — exact Table 6 configuration."""
     rng = np.random.default_rng(seed)
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
+    ev = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
     n_init = min(swarm_size, max(6, budget // 3))
     n_b, K = inst.n_buses, inst.n_requests
 
@@ -296,10 +298,11 @@ def run_vns_zp(
     n4_strength: float = 1.2,
     local_rounds: int = 16,
     drop_prob: float = 0.20,
+    allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
 ) -> Dict[str, object]:
     """VNS-ZP (Cen et al., 2025) — exact Table 6 multi-neighborhood VNS."""
     rng = np.random.default_rng(seed)
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
+    ev = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
     n_b, K = inst.n_buses, inst.n_requests
     anchored = inst.anchored_indices
 
@@ -370,10 +373,11 @@ def run_dls_tou(
     w_occ: float = 0.02,
     valley_retiming_share: float = 0.65,
     perturbation: float = 0.8,
+    allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
 ) -> Dict[str, object]:
     """DLS-TOU (Lu et al., 2025) — deadline-ordered label setting with TOU valley retiming."""
     rng = np.random.default_rng(seed)
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
+    ev = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
     n_b, K = inst.n_buses, inst.n_requests
     anchored_sorted = sorted([r for r in inst.requests if r.is_anchored], key=lambda r: (r.t_end, -r.demand_kWh, r.req_id))
     valley_slots = inst.pi_bus <= float(np.percentile(inst.pi_bus, 35))
@@ -446,6 +450,7 @@ def run_attndrl(
     gradient_updates: int = 900,
     greedy_share: float = 0.10,
     infeasible_reward: float = -6.0,
+    allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
 ) -> Dict[str, object]:
     """AttnDRL (Ding et al., 2025) — exact Table 6 attention encoder-decoder + REINFORCE.
 
@@ -456,7 +461,7 @@ def run_attndrl(
     - Every episode consumes 1 simulator evaluation; gradient updates execute outside eval_count.
     """
     rng = np.random.default_rng(seed)
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
+    ev = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
     n_b, K = inst.n_buses, inst.n_requests
     anchored = [r for r in inst.requests if r.is_anchored]
 

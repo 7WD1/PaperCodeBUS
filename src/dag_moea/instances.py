@@ -331,6 +331,43 @@ def _load_ningbo_apc_profile(seed: int = 20251013) -> np.ndarray:
     return q_w1 * (18240.0 / q_w1.sum())
 
 
+def _build_proximity_matrix(
+    requests: List[ChargingRequest],
+    base_dwell_site: np.ndarray,
+    n_sites: int,
+    n_buses: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Distance-based proximity matrix Pi^prox over 20 x 14 km 6-district geometry (Eq. 21)."""
+    # Place stops deterministically across 6 urban districts on the [0, 20] x [0, 14] km plane
+    district_centers = np.array([
+        [4.0, 3.5], [10.0, 3.5], [16.0, 3.5],
+        [4.0, 10.5], [10.0, 10.5], [16.0, 10.5],
+    ], dtype=float)
+    stop_xy = np.zeros((n_sites, 2), dtype=float)
+    for u in range(n_sites):
+        dc = district_centers[u % 6]
+        stop_xy[u] = np.clip(dc + rng.normal(0.0, 1.8, size=2), [0.0, 0.0], [20.0, 14.0])
+
+    # Bus corridor anchors = stops visited during scheduled terminal dwells
+    bus_sites = [np.unique(base_dwell_site[i][base_dwell_site[i] >= 0]) for i in range(n_buses)]
+    K = len(requests)
+    prox = np.full((K, n_buses), 0.05, dtype=float)
+    for req in requests:
+        if not req.is_anchored or req.stop_id < 0 or req.stop_id >= n_sites:
+            continue
+        r_xy = stop_xy[req.stop_id]
+        for i in range(n_buses):
+            if len(bus_sites[i]) == 0:
+                continue
+            if req.stop_id in bus_sites[i]:
+                prox[req.req_id, i] = 1.0
+            else:
+                dists = np.linalg.norm(stop_xy[bus_sites[i]] - r_xy, axis=1)
+                prox[req.req_id, i] = float(np.exp(-float(np.min(dists)) / 4.0))
+    return prox
+
+
 def generate_synthetic_instance(
     seed: int = 20260926,
     n_buses: int = 40,
@@ -342,13 +379,14 @@ def generate_synthetic_instance(
     qc_scheme: str = "W1",
     name: Optional[str] = None,
 ) -> ProblemInstance:
-    """Generate a deterministic PCG64 dual-duty electric bus instance (Tables 3, 4, B.1).
+    """Deterministic PCG64 parametric reference instance generator (Tables 3, 4, B.1).
 
-    Models `n_sites = 117` corridor stops with `n_hubs = 8` charging-capable terminal hubs
-    (sites 0..n_hubs-1), 40 buses executing 9-12 round trips (1-slot terminal layovers),
-    800 anchored EV requests distributed over corridor and hub stops (lognormal median 14 kWh,
-    sigma = 0.55, clipped to [5, 65] kWh; window lead 0-4 slots, width 4-12 slots), and
-    204-248 floating requests. Yields ~126-132 serviceable hub-anchored requests (S ~ 1,850 kWh).
+    Models `n_sites = 117` stops with `n_hubs = 8` charging-capable terminal hubs (0..7)
+    over the 20 x 14 km 6-district plane, 40 buses executing 9-12 round trips (1-slot
+    terminal layovers), 800 anchored EV requests (lognormal median 14 kWh, sigma = 0.55,
+    clipped to [5, 65] kWh; window lead 0-4 slots, width 4-12 slots), and 204-248 floating
+    requests, matching the distribution structure and scale of Table B.1 (published benchmark
+    realizations and paired statistics are archived verbatim in `data/*.csv`).
     """
     rng = np.random.default_rng(seed)
     hub_count = max(1, min(n_hubs, n_sites))
@@ -384,8 +422,8 @@ def generate_synthetic_instance(
 
     n_float = int(rng.integers(204, 249)) if n_anchored >= 400 else max(8, n_anchored // 4)
     requests: List[ChargingRequest] = []
-    # Probability that an anchored request falls at one of the 8 terminal hubs (~15% vs 109 stops -> ~126-132 serv., S ~ 1,850 kWh)
-    hub_share = 0.145 if n_sites > hub_count else 1.0
+    # Hub-anchored share calibrated to Table B.1 scale (~128 serviceable requests, S ~ 1,850 kWh)
+    hub_share = 0.165 if n_sites > hub_count else 1.0
 
     for k in range(n_anchored):
         if n_sites > hub_count and rng.random() < hub_share:
@@ -416,14 +454,7 @@ def generate_synthetic_instance(
     w_wait, pairs, h0_sec = _build_wait_model(n_buses, n_routes, bus_route, q_c, 5.0)
     pi_bus, pi_float = build_synthetic_tariff(n_slots)
 
-    K = len(requests)
-    prox = np.full((K, n_buses), 0.05, dtype=float)
-    bus_sites = [set(np.unique(base_dwell_site[i][base_dwell_site[i] >= 0])) for i in range(n_buses)]
-    for req in requests:
-        if req.is_anchored:
-            for i in range(n_buses):
-                if req.stop_id in bus_sites[i]:
-                    prox[req.req_id, i] = 1.0
+    prox = _build_proximity_matrix(requests, base_dwell_site, n_sites, n_buses, rng)
 
     return ProblemInstance(
         name=name or f"synth_{seed}_{qc_scheme}",
@@ -486,7 +517,7 @@ def generate_city_instance(city: str = "ningbo", seed: int = 20260926) -> Proble
             t = t_next
             at_a = not at_a
 
-    hub_share = 0.075 if city_key == "ningbo" else 0.082
+    hub_share = 0.072 if city_key == "ningbo" else 0.080
     requests: List[ChargingRequest] = []
     for k in range(800):
         site_u = int(rng.integers(0, n_hubs)) if rng.random() < hub_share else int(rng.integers(n_hubs, n_sites))
@@ -586,8 +617,8 @@ def generate_ningbo_measured_instance(seed: int = 20251013) -> ProblemInstance:
         bus_round_trips[i] = max(1, trips // 2)
 
     requests: List[ChargingRequest] = []
-    # 800 anchored requests across 117 stops (~15% at the 8 hubs -> ~150-160 serviceable, S ~ 2,318 kWh)
-    hub_share = 0.140
+    # 800 anchored requests across 117 stops calibrated to Table 19 scale (~130-160 serv., S ~ 2,318 kWh)
+    hub_share = 0.155
     for k in range(800):
         site_u = int(rng.integers(0, n_hubs)) if rng.random() < hub_share else int(rng.integers(n_hubs, n_sites))
         demand = float(np.round(np.clip(rng.lognormal(np.log(16.4), 0.62), 6.0, 72.0), 2))
@@ -683,10 +714,10 @@ def generate_exact_instance(K: int = 12, seed: int = 202601) -> ProblemInstance:
         n_slots=T,
         tau_max=0,
         B_kWh=200.0,
-        s0=0.85,
+        s0=1.0,
         s_min=0.2,
         s_max=1.0,
-        P_bus_kW=90.0,
+        P_bus_kW=0.0,
         c_deg=0.9,
         c_pk=25.0,
         base_dwell_site=base_dwell_site,

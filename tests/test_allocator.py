@@ -1,4 +1,4 @@
-"""50 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, evaluator, baselines, and DAG-MOEA."""
+"""60 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
 
 from __future__ import annotations
 
@@ -494,6 +494,42 @@ class TestPaperCodeBUS(unittest.TestCase):
         self.assertNotAlmostEqual(out1["final_W_enc1_norm"], out0["final_W_enc1_norm"], places=7)
         # Verify nonzero waiting change is achievable on at least one evaluated/archived policy
         self.assertTrue(any(abs(x[0]) > 0.0 for x in out1["reporting_front"]))
+
+    def test_59_exact_instance_cpsat_evaluator_feasible_parity(self):
+        # Verify generate_exact_instance disables terminal bus recharge (P_bus_kW == 0) so CP-SAT
+        # and ChronologicalEvaluator share the exact same feasible set and f3 = c_deg * delivered / eta_v
+        inst = generate_exact_instance(K=12, seed=202601)
+        self.assertEqual(inst.P_bus_kW, 0.0)
+        self.assertEqual(len(inst.floating_indices), 0)
+        ev = ChronologicalEvaluator(inst)
+        # Assign every anchored request to an eligible bus within its usable battery cap
+        x = np.zeros(inst.n_buses + 2 * inst.n_requests, dtype=int)
+        x[inst.n_buses : inst.n_buses + inst.n_requests] = -1
+        for r in inst.requests:
+            for i in range(inst.n_buses):
+                if np.any(inst.base_dwell_site[i, r.t_start : r.t_end + 1] == r.stop_id):
+                    x[inst.n_buses + r.req_id] = i
+                    x[inst.n_buses + inst.n_requests + r.req_id] = 4
+                    break
+        res = ev.evaluate(x)
+        expected_f3 = inst.c_deg * (res.delivered_anchored_kWh / inst.eta_v)
+        self.assertAlmostEqual(res.f3_cost, expected_f3, places=6)
+
+    def test_60_normalized_pooled_hv_bounded_and_one_pass_baselines(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from run_tuning import score_normalized_pooled_hv
+        fronts = [
+            np.array([[-100.0, 200.0, 500.0], [-50.0, 150.0, 480.0]]),
+            np.array([[-20.0, 300.0, 600.0]]),
+        ]
+        hvs = score_normalized_pooled_hv(fronts)
+        for v in hvs:
+            self.assertGreaterEqual(v, 0.0)
+            self.assertLessEqual(v, 1.0)
+        inst = generate_synthetic_instance(seed=20260901, n_buses=8, n_routes=4, n_sites=6, n_hubs=4, n_slots=36, n_anchored=30)
+        for fn in (run_c_nsga2, run_imopso, run_vns_zp, run_dls_tou, run_attndrl):
+            out = fn(inst, budget=25, seed=10301, allocator_mode=AllocatorMode.ONE_PASS_PROP)
+            self.assertEqual(out["eval_count"], 25)
 
 
 if __name__ == "__main__":

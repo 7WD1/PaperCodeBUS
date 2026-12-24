@@ -194,10 +194,12 @@ class DAGMOEA:
         ema_gain = np.zeros(N, dtype=float)
         op_counts = np.zeros(4, dtype=int)
         gen = 0
-        r_search = np.array([5.25e7, 5.25e7, 5.25e7], dtype=float)
-        v_search = float(5.25e7 ** 3)
+        # Shift origin below negative f_1 values so search HV stays strictly in (0, 1) without clamping
+        f_floor = np.array([-5.0e6, 0.0, 0.0], dtype=float)
+        r_search = np.array([5.25e7, 5.25e7, 5.25e7], dtype=float) - f_floor
+        v_search = float(np.prod(r_search))
         ema_hv = 0.0
-        prev_hv = 0.0
+        prev_ema_hv = 0.0
 
         # Freeze initial archive extrema z_0, s_0 for static-ideal variant A1
         init_objs = np.array([e.res.objectives for e in archive], dtype=float) if archive else np.array([r.objectives for r in pop_res])
@@ -218,11 +220,11 @@ class DAGMOEA:
                 z_g, s_g = z_init, s_init
 
             # Normalized internal search HV (Eq. 36, Table 5: r^search = 5.25e7 * 1_3)
-            raw_hv = hypervolume_3d(arch_objs, r_search)
+            raw_hv = hypervolume_3d(arch_objs - f_floor, r_search)
             hv_norm = float(np.clip(raw_hv / v_search, 0.0, 1.0))
+            prev_ema_hv = ema_hv
             ema_hv = hv_norm if gen == 1 else (0.70 * ema_hv + 0.30 * hv_norm)
-            hv_rel_gain = (hv_norm - prev_hv) / max(prev_hv, 1e-12) if gen > 1 else 1.0
-            prev_hv = hv_norm
+            hv_rel_gain = (ema_hv - prev_ema_hv) / max(prev_ema_hv, 1e-12) if gen > 1 else 1.0
 
             g_stored = np.array([
                 scalarize_tchebycheff(pop_res[j].objectives, W[j], z_g, s_g, bool(is_bd[j]), signed=cfg.signed_tcheb)
@@ -328,19 +330,20 @@ class DAGMOEA:
 
                 self.selector.observe(state, action, reward, path_eligible=path_eligible)
 
-            # Periodic SVD recentering (Eqs. 28-32) and HV-stall-gated archive-seeded restarts
-            hv_stalled = (hv_rel_gain < 0.002)
-            if cfg.use_adaptive_dirs and (gen % cfg.g_rst == 0) and hv_stalled and len(archive) >= 8:
-                in_indices = [j for j in range(N) if (not is_bd[j]) and stagnation[j] >= cfg.s_rc]
-                if in_indices:
-                    in_indices.sort(key=lambda j: abs(W[j, 0] - W[j, 1]), reverse=True)
-                    quota = max(1, int(round(cfg.q_dir * np.sum(~is_bd))))
-                    chosen_rc = in_indices[:quota]
-                    arch_objs = np.array([e.res.objectives for e in archive], dtype=float)
-                    W = recenter_interior_directions(W, is_bd, arch_objs, chosen_rc, self.rng)
-                    nbrs = compute_neighborhoods(W, cfg.t_n)
-                    for j in chosen_rc:
-                        stagnation[j] = 0
+            # Periodic SVD recentering (Eqs. 28-32) and independent HV-stall-gated restarts
+            hv_gate = (gen == cfg.g_rst) or (hv_rel_gain < 0.002)
+            if (gen % cfg.g_rst == 0) and hv_gate and len(archive) >= 8:
+                if cfg.use_adaptive_dirs:
+                    in_indices = [j for j in range(N) if (not is_bd[j]) and stagnation[j] >= cfg.s_rc]
+                    if in_indices:
+                        in_indices.sort(key=lambda j: abs(W[j, 0] - W[j, 1]), reverse=True)
+                        quota = max(1, int(round(cfg.q_dir * np.sum(~is_bd))))
+                        chosen_rc = in_indices[:quota]
+                        arch_objs = np.array([e.res.objectives for e in archive], dtype=float)
+                        W = recenter_interior_directions(W, is_bd, arch_objs, chosen_rc, self.rng)
+                        nbrs = compute_neighborhoods(W, cfg.t_n)
+                        for j in chosen_rc:
+                            stagnation[j] = 0
 
                 rst_targets = np.argsort(-stagnation)[:cfg.n_rst]
                 for j in rst_targets:

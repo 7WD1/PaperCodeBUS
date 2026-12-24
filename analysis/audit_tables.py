@@ -191,6 +191,19 @@ def main() -> None:
         ev_rows = list(csv.DictReader(f))
     check(abs(sum(float(r["prob_mass"]) for r in ev_rows) - 1.0) < 1e-4, "Ningbo EV demand hist sum != 1.0")
 
+    # 10. YAML configuration cross-audit (configs/city_measured.yaml)
+    import yaml
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "city_measured.yaml"
+    with open(cfg_path, encoding="utf-8") as f:
+        cm = yaml.safe_load(f)
+    nm_cfg = cm["ningbo_measured"]
+    iqr = nm_cfg["avl_iqr_dwell_min"]
+    check(iqr == [5.4, 10.2], f"city_measured.yaml avl_iqr_dwell_min {iqr} != [5.4, 10.2]")
+    check(iqr[0] > 5.0 and abs(float(nm_cfg["avl_share_ge_5min_pct"]) - 81.6) < 0.05, "YAML IQR vs >=5min share inconsistent")
+    check(int(nm_cfg["avl_valid_layovers"]) == 9642, "YAML avl_valid_layovers != 9642")
+    check(int(nm_cfg["depot_sessions"]) == 1126, "YAML depot_sessions != 1126")
+    check(int(nm_cfg["apc_total_weight_P"]) == 18240, "YAML apc_total_weight_P != 18240")
+
     if failures:
         print(f"AUDIT FAILED ({len(failures)} failures out of {checks} checks):")
         for msg in failures:

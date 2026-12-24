@@ -40,7 +40,7 @@ ningbo_measured:
   avl_valid_layovers: 9642
   avl_timestamp_imputation_pct: "<0.8"
   avl_median_dwell_min: 6.8
-  avl_iqr_dwell_min: [4.1, 10.2]
+  avl_iqr_dwell_min: [5.4, 10.2]
   avl_p90_dwell_min: 13.6
   avl_share_ge_5min_pct: 81.6
   avl_ks_stat: 0.041

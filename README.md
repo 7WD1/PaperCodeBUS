@@ -2,8 +2,8 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Journal](https://img.shields.io/badge/Journal-Transportation%20Research%20Part%20C-005288?style=flat-square)](https://www.sciencedirect.com/journal/transportation-research-part-c-emerging-technologies)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-58%20Passing-2A8C7B?style=flat-square)](tests/test_allocator.py)
-[![Audit](https://img.shields.io/badge/Consistency%20Audit-247%2F247%20Checks-1B3B6F?style=flat-square)](analysis/audit_tables.py)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-60%20Passing-2A8C7B?style=flat-square)](tests/test_allocator.py)
+[![Audit](https://img.shields.io/badge/Consistency%20Audit-252%2F252%20Checks-1B3B6F?style=flat-square)](analysis/audit_tables.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-D4912A?style=flat-square)](LICENSE)
 
 Official reference implementation, configuration package, and statistical verification suite for:
@@ -25,7 +25,7 @@ Electric buses parked during scheduled terminal layovers can supply vehicle-to-v
 3. **Matched Published Baselines, Selector & Allocator Benchmarks, Ningbo-Measured Loader, and Exact CP-SAT Model**  
    Faithful runnable implementations of C-NSGA-II, IMOPSO, VNS-ZP, DLS-TOU, and AttnDRL (attention encoder–decoder with infeasible masking and REINFORCE gradient updates at $\eta = 1\times 10^{-3}$, $d=16$, hidden width 24, 900 updates; Table 6), a matched Latin-hypercube tuning harness (`scripts/run_tuning.py`), eight operator selectors (Table 13), five slot allocators (Table 11), eight passenger-weight schemes ($W_0$–$W_7$, Table 23), the calibrated `Ningbo-Measured` empirical loader (Table 19), and the multi-slot OR-Tools CP-SAT exact model (Table 22) plus the Appendix C Theorem 2 (`3-PARTITION`, $m=2$, YES and equal-sum-200 NO) verifier.
 4. **Statistical Verification & Consistency Audit**  
-   Exact $2^{10}$ permutation Wilcoxon–Pratt tests, Holm–Bonferroni adjustments, 95% $t$-confidence intervals, Cohen's $d_z$ across all five block-level tables (`block_means.csv`, `ablation_blocks.csv`, `selector_blocks.csv`, `scalar_blocks.csv`, `allocator_blocks.csv`), exact 3D hypervolume and IGD scoring (`src/dag_moea/metrics.py`), empirical Ningbo-Measured calibration histograms (`ningbo_measured_*.csv`), and 247 automated cross-table arithmetic, Law-of-Total-Variance, eligibility, and diurnal-profile checks.
+   Exact $2^{10}$ permutation Wilcoxon–Pratt tests, Holm–Bonferroni adjustments, 95% $t$-confidence intervals, Cohen's $d_z$ across all five block-level tables (`block_means.csv`, `ablation_blocks.csv`, `selector_blocks.csv`, `scalar_blocks.csv`, `allocator_blocks.csv`), exact 3D hypervolume and IGD scoring (`src/dag_moea/metrics.py`), empirical Ningbo-Measured calibration histograms (`ningbo_measured_*.csv`), and 252 automated cross-table arithmetic, Law-of-Total-Variance, eligibility, empirical-YAML, and diurnal-profile checks.
 
 ---
 
@@ -37,22 +37,22 @@ cd PaperCodeBUS
 pip install -r requirements.txt
 ```
 
-Run the complete verification suite (58 unit tests, exact statistics recomputation, 247-check consistency audit, smoke benchmark, and matched 6-method LHS tuning harness):
+Run the complete verification suite (60 unit tests, exact statistics recomputation, 252-check consistency audit, smoke benchmark, and matched 6-method LHS tuning harness):
 
 ```bash
-# 1. Run all 58 unit tests (Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines & DAG-MOEA)
+# 1. Run all 60 unit tests (Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines & DAG-MOEA)
 python -m unittest discover -s tests -v
 
 # 2. Recompute exact paired Wilcoxon-Pratt, Holm p-values, 95% CIs, and Cohen's d_z for Tables 8-13
 python analysis/recompute_stats.py
 
-# 3. Verify 247 cross-table arithmetic, Law of Total Variance, eligibility, empirical CSV & Table D.1 checks
+# 3. Verify 252 cross-table arithmetic, Law of Total Variance, eligibility, empirical CSV, YAML & Table D.1 checks
 python analysis/audit_tables.py
 
 # 4. Run end-to-end smoke benchmark (Theorem 2, Ningbo-Measured, DAG-MOEA + all 5 Table 6 baselines)
 python scripts/run_smoke.py
 
-# 5. Run matched 6-method Latin-hypercube tuning harness with exact 3D HV scoring (Section 5.1.3)
+# 5. Run matched 6-method LHS tuning harness (--allocator-mode one_pass or two_pass; Section 5.1.3)
 python scripts/run_tuning.py
 ```
 
@@ -72,7 +72,7 @@ python scripts/run_tuning.py
 | Complete DAG-MOEA & exact evaluation accounting | Algorithm 2, Eqs. (18)–(19), Table 5 | [`src/dag_moea/solver.py`](src/dag_moea/solver.py), [`configs/dag_moea.yaml`](configs/dag_moea.yaml) |
 | Matched published baselines & LHS tuning harness | Section 5.1.3, Tables 6–7, B.2–B.3 | [`src/dag_moea/baselines.py`](src/dag_moea/baselines.py), [`scripts/run_tuning.py`](scripts/run_tuning.py), [`configs/baselines_tuned.yaml`](configs/baselines_tuned.yaml) |
 | Ningbo-Measured empirical loader & calibration | Section 5.6.1, Tables 19–21 | [`src/dag_moea/instances.py`](src/dag_moea/instances.py), [`configs/city_measured.yaml`](configs/city_measured.yaml) |
-| Block-level HV data, exact stats & 247-check auditor | Sections 5.2–5.6, Tables 8–23, Appendices A–D | [`data/`](data/), [`analysis/recompute_stats.py`](analysis/recompute_stats.py), [`analysis/audit_tables.py`](analysis/audit_tables.py) |
+| Block-level HV data, exact stats & 252-check auditor | Sections 5.2–5.6, Tables 8–23, Appendices A–D | [`data/`](data/), [`analysis/recompute_stats.py`](analysis/recompute_stats.py), [`analysis/audit_tables.py`](analysis/audit_tables.py) |
 
 ---
 
@@ -88,7 +88,7 @@ PaperCodeBUS/
 ├── src/dag_moea/
 │   ├── allocator.py              # Algorithm 1 two-pass WF (eps_E) + 4 alternative allocators
 │   ├── evaluator.py              # Deterministic chronological evaluator + W7 elastic demand
-│   ├── instances.py              # PCG64 synthetic (117 stops, 8 hubs), city, Ningbo-Measured, exact
+│   ├── instances.py              # PCG64 synthetic (117 stops, 8 hubs, 2D proximity), city, Ningbo-Measured, exact
 │   ├── metrics.py                # Exact 3D sweep-line hypervolume (Eq. 36 / Sec. 5.2) & IGD
 │   ├── scalarization.py          # Signed Tchebycheff (Prop. 2) & SVD direction recentering
 │   ├── selector.py               # Dueling neural selector (Eqs. 36-44) & 7 alternatives
@@ -112,12 +112,12 @@ PaperCodeBUS/
 │   └── route_weights_qc.csv      # 12-route passenger weights matching diurnal profile (Table D.1)
 ├── analysis/
 │   ├── recompute_stats.py        # Exact 2^10 Wilcoxon-Pratt, Holm, 95% t-CI, Cohen's dz
-│   └── audit_tables.py           # 247-check cross-table, LTV, empirical & diurnal-profile auditor
+│   └── audit_tables.py           # 252-check cross-table, LTV, empirical, YAML & diurnal-profile auditor
 ├── scripts/
 │   ├── run_smoke.py              # End-to-end runnable smoke test across all 6 methods + Ningbo-Measured
-│   └── run_tuning.py             # Runnable matched 6-method LHS tuning harness with 3D HV scoring
+│   └── run_tuning.py             # Runnable matched 6-method LHS tuning harness (one-pass & two-pass, exact 3D HV)
 ├── tests/
-│   └── test_allocator.py         # 58 unit tests covering every theorem, proposition, allocator & baseline
+│   └── test_allocator.py         # 60 unit tests covering every theorem, proposition, allocator & baseline
 ├── Makefile
 ├── environment.yml
 ├── requirements.txt
