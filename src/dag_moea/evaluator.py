@@ -1,11 +1,11 @@
-"""Deterministic chronological evaluator (Section 3.4-3.5 and Algorithm 3).
+"""Deterministic chronological evaluator (Sections 3.3-3.4 and Algorithm 1).
 
 Evaluates any integer encoding x = (tau, a, p) into:
 - f_1: passenger waiting-time change (passenger-seconds/day, Eq. 1)
-- f_2: unserved charging energy (kWh/day, Eq. 3)
-- f_3: daily operating cost with two-tier TOU, throughput degradation, and peak demand (Eq. 4)
+- f_2: unserved charging energy (kWh/day, Eq. 5)
+- f_3: daily operating cost with two-tier TOU, throughput degradation, and peak demand (Eq. 6)
 - physical feasibility flag v_e in {0, 1} checking Eqs. (5)-(12)
-- operational eligibility under Delta w <= 1e-8 and f_3 <= 1.10 * f_3^base (Eq. 47)
+- operational eligibility under Delta w <= 1e-8 and f_3 <= 1.10 * f_3^base (Eq. 49)
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ class EvalResult:
 
     @property
     def kpi_vector(self) -> np.ndarray:
-        """Five lower-is-better dimensions used by S8 KPI verification (Section 4.4)."""
+        """Five lower-is-better dimensions used by final-phase KPI verification (Section 4.4, Eq. 45)."""
         return np.array(
             [self.f1, self.f2, self.f3, self.degradation_cost, self.peak_power_kW],
             dtype=np.float64,
@@ -121,7 +121,7 @@ class ChronologicalEvaluator:
         self.f3_base = self._compute_baseline_cost()
 
     def _simulate_floating_lane(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Simulate floating requests over the independent global grid lane (Eq. 10)."""
+        """Simulate floating requests over the independent global grid lane (Eq. 12)."""
         inst = self.inst
         T = inst.T
         dt = inst.delta_t_hr
@@ -159,7 +159,7 @@ class ChronologicalEvaluator:
         return max(res.f3, 1.0)
 
     def decode_vector(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Split and clip integer encoding x = (tau, a, p) (Table 2)."""
+        """Split and clip integer encoding x = (tau, a, p) (Table 1)."""
         inst = self.inst
         tau = project_offsets(x[:inst.n_I], inst)
         a = np.clip(np.rint(x[inst.n_I:inst.n_I + inst.K]).astype(np.int32), -1, inst.n_I - 1)
@@ -221,7 +221,7 @@ class ChronologicalEvaluator:
             # 1) Propulsion consumption
             prop_drain = inst.gamma_kWh_per_km * dist[:, t]
 
-            # 2) Terminal bus recharge (independent cap P_grid_bus^cap, Eq. 9)
+            # 2) Terminal bus recharge (independent cap P_grid_bus^cap, Eq. 11)
             recharge_req = np.zeros(n_I, dtype=np.float64)
             site_rechargers: Dict[int, List[int]] = {}
             price_trigger = inst.pi_bus[t] <= inst.chi_pi * self.median_pi_bus
@@ -244,7 +244,7 @@ class ChronologicalEvaluator:
                     admitted_recharge[i] = recharge_req[i] * scale_r
                     g_bus_t[t] += admitted_recharge[i]
 
-            # 3) Collision arbitration (Eq. 7): at most one active V2V delivery per bus-slot
+            # 3) Collision arbitration (Eq. 9): at most one active V2V delivery per bus-slot
             site_claims: Dict[int, List[SlotClaim]] = {}
             claim_bus: Dict[int, int] = {}
             for i in range(n_I):
@@ -278,9 +278,9 @@ class ChronologicalEvaluator:
                         )
                     )
                     claim_bus[k] = i
-                    break  # Eq. (7): one active delivery per bus per slot
+                    break  # Eq. (9): one active delivery per bus per slot
 
-            # 4) Site power sharing & residual redistribution (Algorithm 3, Eq. 8)
+            # 4) Site power sharing & residual redistribution (Algorithm 1, Eq. 10)
             v2v_drain = np.zeros(n_I, dtype=np.float64)
             for u, claims_u in site_claims.items():
                 d_u, xi_u = allocate_slot_energy(
@@ -308,13 +308,13 @@ class ChronologicalEvaluator:
             if np.any(soc < soc_min_kWh - 1e-6) or np.any(soc > soc_max_kWh + 1e-6):
                 feasible = False
 
-        # f_2: total unserved energy (Eq. 3)
+        # f_2: total unserved energy (Eq. 5)
         unserved_all = np.maximum(0.0, inst.req_zeta - delivered)
         f2 = float(np.sum(unserved_all))
         delivered_anchored = float(np.sum(delivered[self.serviceable_mask]))
         unserved_serviceable = max(0.0, self.S_kWh - delivered_anchored)
 
-        # f_3: grid purchases + V2V throughput degradation + hourly peak demand (Eq. 4)
+        # f_3: grid purchases + V2V throughput degradation + hourly peak demand (Eq. 6)
         grid_cost = float(np.dot(inst.pi_bus, g_bus_t) + np.dot(inst.pi_float, self._float_grid_t))
         v2v_throughput = float(np.sum(delivered[inst.is_anchored])) / inst.eta_v
         deg_cost = inst.c_deg * v2v_throughput

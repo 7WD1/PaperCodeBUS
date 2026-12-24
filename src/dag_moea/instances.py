@@ -3,7 +3,7 @@
 Implements:
 - Held-out synthetic instances (seeds 20260926-20260928) and dev instances (20260901-20260903)
 - Exact 12-route passenger weights q_c (Appendix D, Table D.1; P = 8,400) and
-  eight sensitivity schemes W0-W7 (Section 5.6 / Table E7.1)
+  eight sensitivity schemes W0-W7 (Section 5.6.3, Table 23)
 - Two-tier time-of-use tariff schedule (Table 4) and calibrated city/measured tariffs
 - Exact-solver scalability instances I1-I7 (K = 12..96, m = K/3, T = 3K)
 """
@@ -141,7 +141,7 @@ def build_two_tier_tariff(
 
 
 def build_route_weights_qc(scheme: str = "W1", seed: int = 10201) -> Tuple[np.ndarray, float]:
-    """Build 240-interval passenger weights q_c under schemes W0-W7 (Table E7.1 / Table D.1)."""
+    """Build 240-interval passenger weights q_c under schemes W0-W7 (Table 23 / Table D.1)."""
     # 12 routes x 20 intervals/route = 240 intervals
     factors_w1 = np.array([0.55] * 6 + [0.85] * 6 + [1.25] * 8, dtype=np.float64)
     factors_w1 = factors_w1 / np.mean(factors_w1)
@@ -315,7 +315,7 @@ def generate_synthetic_instance(
 
 
 def generate_exact_instance(K: int = 12, seed: int = 100) -> ScenarioInstance:
-    """Generate a scaled all-anchored zero-offset instance for CP-SAT benchmarks (Table E5.1)."""
+    """Generate a scaled all-anchored zero-offset instance for CP-SAT benchmarks (Section 5.6.2, Table 22)."""
     rng = np.random.default_rng(np.random.PCG64(seed + K))
     m = max(1, (K + 2) // 3)
     T = 3 * K

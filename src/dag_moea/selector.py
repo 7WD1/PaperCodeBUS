@@ -205,7 +205,7 @@ class DuelingNeuralSelector(BaseSelector):
         return Q, h, z1
 
     def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        """Select action via epsilon-greedy policy (Eq. 37) with late steering (Eq. 38)."""
+        """Select action via epsilon-greedy policy (Eq. 44) with late steering (Eq. 44)."""
         Q, _, _ = self.forward(state.reshape(1, -1))
         c_star = int(np.argmax(Q[0]))
         eps = self.eps_min + (self.eps_0 - self.eps_min) * max(0.0, 1.0 - eval_frac)
@@ -224,7 +224,7 @@ class DuelingNeuralSelector(BaseSelector):
         return int(self.rng.choice(self.n_actions, p=probs))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
-        """Path-gated replay insertion (Eqs. 40-41) and summed-Huber momentum SGD step (Eq. 42)."""
+        """Path-gated replay insertion (Eqs. 40-41) and summed-Huber momentum SGD step (Eq. 44)."""
         if self.path_gate and not path_eligible:
             return
         self.replay.append((state.copy(), int(action), float(reward)))

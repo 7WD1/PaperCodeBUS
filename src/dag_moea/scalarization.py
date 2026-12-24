@@ -3,8 +3,8 @@
 Implements Section 4.2 of the revised manuscript:
 - Pruned Das-Dennis lattice (H_DD = 12, M = 3 -> 91 directions pruned to N = 80)
 - Immutable raw-boundary class J_bd = {j: w_{j,1}^{(0)} >= theta_bd} (28/80 = 35%)
-- Signed Tchebycheff scalarization d^s_{j,m}(x) = y_{j,m}(x) - z_{j,m} (Eq. 24)
-  satisfying Proposition 1 (dominance monotonicity)
+- Signed Tchebycheff scalarization d^s_{j,m}(x) = y_{j,m}(x) - z_{j,m} (Eqs. 25-26)
+  satisfying Proposition 2 (dominance monotonicity)
 - Archive-gap SVD recentering of interior directions (Eqs. 27-30)
 """
 

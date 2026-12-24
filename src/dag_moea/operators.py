@@ -1,12 +1,12 @@
 """Initialization (S1), dwell-aware variation pool (S4: OP0-OP3), and final relocation (S6).
 
-Implements Sections 4.1, 4.2, and 4.4 (Algorithm 2) of the revised manuscript:
-- Event-guided initialization (Eq. 20)
+Implements Sections 4.1, 4.2, 4.4, and 4.5 (Algorithm 3) of the revised manuscript:
+- Event-guided initialization (Eq. 21)
 - Greedy & proximity-biased initializers (Eqs. 18-19)
 - OP0 (rounded SBX), OP1 (segment exchange + offset mutation),
   OP2 (dwell-contact guided insertion, Eqs. 31-33), OP3 (single-parent local bundle)
 - Composite perturbation with strength-scaled probabilities (Table 5)
-- S6 final-candidate relocation screen (Algorithm 2, Eq. 45)
+- S6 final-candidate relocation screen (Algorithm 3, Eqs. 46-47)
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def build_event_guided_solution(
     omega_contact: float = 100.0,
     eps_arch: float = 1e-12,
 ) -> np.ndarray:
-    """S1 event-guided constructor (Section 4.1, Eq. 20)."""
+    """S1 event-guided constructor (Section 4.1, Eq. 21)."""
     tau = np.zeros(inst.n_I, dtype=np.int32)
     mask_t = rng.random(inst.n_I) < q_tau_init
     if np.any(mask_t):
@@ -390,7 +390,7 @@ def s6_final_relocation(
     band_factor: float = 0.999,
     max_receivers: int = 4,
 ) -> np.ndarray:
-    """Algorithm 2: Final-candidate S6 relocation screen (Section 4.4, Eq. 45)."""
+    """Algorithm 3: Final-candidate S6 relocation screen (Section 4.5, Eqs. 46-47)."""
     out = x.copy()
     n_I, K = inst.n_I, inst.K
     tau = project_offsets(out[:n_I], inst)
@@ -400,7 +400,7 @@ def s6_final_relocation(
     dwell, _ = shift_dwell_schedule(inst, tau)
     dt = inst.delta_t_hr
 
-    # Heuristic headroom cap C_i^heur (Eq. 13)
+    # Heuristic headroom cap C_i^heur (Eq. 15)
     W = (inst.s_max - inst.s_min) * inst.B_kWh
     c_heur = np.maximum(inst.chi_0 * W, W * (1.0 - inst.chi_r * inst.round_trips_J))
 

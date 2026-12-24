@@ -1,4 +1,4 @@
-"""42 unit tests verifying Algorithm 3, Proposition 1, Proposition 2, evaluator, and DAG-MOEA."""
+"""42 unit tests verifying Algorithm 1, Proposition 1, Proposition 2, evaluator, and DAG-MOEA."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ SCALE = ETA * DT
 
 
 class TestAllocatorAndCore(unittest.TestCase):
-    # --- Tests 1-14: Algorithm 3 allocator & Proposition 2 (work-conserving) ---
+    # --- Tests 1-14: Algorithm 1 allocator & Proposition 1 (work-conserving) ---
     def test_01_empty_claims(self):
         d, xi = allocate_slot_energy([], 150.0, ETA, DT)
         self.assertEqual(d, {})
@@ -168,7 +168,7 @@ class TestAllocatorAndCore(unittest.TestCase):
         self.assertAlmostEqual(jain_fairness_index([0.8, 0.8, 0.8]), 1.0)
         self.assertLess(jain_fairness_index([1.0, 0.0, 0.0]), 0.4)
 
-    # --- Tests 23-30: Signed Tchebycheff (Proposition 1) & counterexample ---
+    # --- Tests 23-30: Signed Tchebycheff (Proposition 2) & counterexample ---
     def test_23_absolute_deviation_counterexample_rejects_improving_child(self):
         W = np.array([[0.5, 0.5]])
         sc_abs = SignedTchebycheff(W, theta_bd=0.5, rho_te=0.0, signed=False)

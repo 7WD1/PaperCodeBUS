@@ -1,9 +1,9 @@
 """Complete DAG-MOEA solver (Algorithm 1) with exact evaluation accounting.
 
 Implements Section 4 (Algorithm 1 & Algorithm 2):
-- Exact evaluation accounting e = N_init + N_reg + N_rst + N_ver = E (Eq. 17)
+- Exact evaluation accounting e = N_init + N_reg + N_rst + N_ver = E (Eq. 18)
 - Search archive A_e with crowding truncation and offline reporting record Q_e (Eqs. 21-22)
-- Mixed-space signed Tchebycheff decomposition (Eqs. 23-24) and bounded writes R_nbr (Eq. 25)
+- Mixed-space signed Tchebycheff decomposition (Eqs. 23-24) and bounded writes R_nbr (Eq. 27)
 - Archive-gap SVD direction recentering and stagnation restarts (Eqs. 26-30)
 - Path-gated dueling neural operator selection (Eqs. 35-42)
 - Final S6 relocation, S8 KPI verification, compromise x*, and eligible operating plan x^op (Eqs. 43-47)
@@ -126,7 +126,7 @@ def update_nondominated_archive(
 
 
 def select_compromise(archive: List[Tuple[np.ndarray, EvalResult]]) -> Optional[Tuple[np.ndarray, EvalResult]]:
-    """Eq. (46): ideal-distance compromise x* over internal archive bounds."""
+    """Eq. (48): ideal-distance compromise x* over internal archive bounds."""
     if not archive:
         return None
     F = np.stack([r.f_vec for _, r in archive], axis=0)
@@ -140,7 +140,7 @@ def select_compromise(archive: List[Tuple[np.ndarray, EvalResult]]) -> Optional[
 def select_operating_plan(
     archive: List[Tuple[np.ndarray, EvalResult]],
 ) -> Tuple[Optional[Tuple[np.ndarray, EvalResult]], bool]:
-    """Eq. (47): lexicographic min (f2, f3, f1) over eligible set; fallback to compromise x*."""
+    """Eq. (49): lexicographic min (f2, f3, f1) over eligible set; fallback to compromise x*."""
     elig = [(x, r) for (x, r) in archive if r.eligible]
     if elig:
         elig.sort(key=lambda item: (item[1].f2, item[1].f3, item[1].f1))
@@ -160,7 +160,7 @@ class RunOutput:
 
 
 class DAGMOEA:
-    """Dwell-Aware Guided Multiobjective Evolutionary Algorithm (Algorithm 1)."""
+    """Dwell-Aware Guided Multiobjective Evolutionary Algorithm (Algorithm 2)."""
 
     def __init__(self, inst: ScenarioInstance, cfg: Optional[DAGMOEAConfig] = None, seed: int = 10201) -> None:
         self.inst = inst
@@ -229,7 +229,7 @@ class DAGMOEA:
         archive_cap = cfg.A_max
         late_entered = False
 
-        # Main evolutionary loop leaving E_ver = 1 reserved verification call (Eq. 17)
+        # Main evolutionary loop leaving E_ver = 1 reserved verification call (Eq. 18)
         while self.evaluator.eval_calls < cfg.E - cfg.E_ver:
             g += 1
             if not late_entered and self.evaluator.eval_calls >= cfg.phi_dense * cfg.E:
@@ -257,7 +257,7 @@ class DAGMOEA:
                 i = int(i)
                 eval_frac = self.evaluator.eval_calls / float(cfg.E)
 
-                # Build 6-dim search context (Eq. 35)
+                # Build 6-dim search context (Eq. 36)
                 nu_i = min(stagnation[i] / float(cfg.S_stag), 1.0)
                 nbr_f = np.stack([pop_res[j].f_vec for j in nbrs[i]], axis=0)
                 nbr_scaled = np.clip((nbr_f - z_g) / s_g, 0.0, 1.0)
@@ -311,11 +311,11 @@ class DAGMOEA:
                     stagnation[i] += 1
                     continue
 
-                # Search archive admission (Eq. 21)
+                # Search archive admission (Eq. 23)
                 archive, admitted = update_nondominated_archive(archive, child_x, res_c, archive_cap)
                 kpi_buf.append((child_x.copy(), res_c))
 
-                # Bounded ordered neighborhood replacement (Eq. 25)
+                # Bounded ordered neighborhood replacement (Eq. 27)
                 write_cap = cfg.R_nbr if cfg.bounded_writes else len(nbrs[i])
                 n_rep = 0
                 for j in nbrs[i]:
@@ -329,7 +329,7 @@ class DAGMOEA:
                         if n_rep >= write_cap:
                             break
 
-                # Immediate reward using frozen stored reference (Eq. 39)
+                # Immediate reward using frozen stored reference (Eq. 40)
                 g_new = scalar.evaluate(res_c.f_vec, i, z_g, s_g)
                 delta_te = (g_prev[i] - g_new) / (abs(g_prev[i]) + cfg.eps_alg)
                 raw_r = float(np.clip(cfg.kappa * delta_te, -cfg.r_max, cfg.r_max)) + cfg.c_aux * (
@@ -374,7 +374,7 @@ class DAGMOEA:
                             pop_res[int(j)] = res_rst
                             stagnation[int(j)] = 0
 
-        # S8 KPI verification candidate (Eq. 43) + S6 relocation (Algorithm 2) + reserved call
+        # Final-phase KPI verification candidate (Eq. 45) + S6 relocation (Algorithm 3) + reserved call
         if kpi_buf:
             kpis = np.stack([r.kpi_vector for _, r in kpi_buf], axis=0)
             m_scale = np.maximum(np.max(np.abs(kpis), axis=0), cfg.eps_alg)
@@ -390,7 +390,7 @@ class DAGMOEA:
         res_ver = _eval_and_record(x_reloc)
         archive, _ = update_nondominated_archive(archive, x_reloc, res_ver, archive_cap + 1)
 
-        # Build offline 200-point reporting view F_E^rep (Eq. 22)
+        # Build offline 200-point reporting view F_E^rep (Eq. 24)
         rep_archive: List[Tuple[np.ndarray, EvalResult]] = []
         for x_a, r_a in archive:
             rep_archive, _ = update_nondominated_archive(rep_archive, x_a, r_a, cfg.report_cap)

@@ -8,7 +8,7 @@
 
 Official reference implementation, configuration package, and statistical verification suite for:
 
-> **Coordinating passenger service and mobile energy delivery with dual-duty electric buses**  
+> **Idle layovers, active chargers: Coordinating passenger service and mobile energy delivery with dual-duty electric buses**  
 > Wen-Dong Jiang, Zijun Wu\*, Jiancheng Long  
 > *Transportation Research Part C: Emerging Technologies* (Manuscript ID: `TRC-26-03361`)
 
@@ -18,14 +18,14 @@ Official reference implementation, configuration package, and statistical verifi
 
 Electric buses parked during scheduled terminal layovers can supply vehicle-to-vehicle (V2V) charging energy to nearby external requests without deviating from fixed routes or extending dwell durations. This repository implements:
 
-1. **Deterministic Chronological Evaluator & Two-Pass Water-Filling Allocator (`Algorithm 3`)**  
-   Exact conflict arbitration under lexicographic priority $\rho_k = (t_k^+, -\zeta_k, k)$, two-pass residual capacity redistribution satisfying the work-conserving property (Proposition 2), independent terminal-grid and floating-lane caps, chronological battery SoC enforcement, and two-tier time-of-use (TOU) tariff accounting.
-2. **DAG-MOEA (`Algorithms 1 & 2`)**  
-   Dwell-aware guided initialization (`S1`), mixed-space decomposition with fixed raw-boundary passenger-impact subproblems (`28/80`) and adaptive SVD-recentered interior directions (`S2–S3`), **signed Tchebycheff scalarization** satisfying dominance monotonicity (Proposition 1), dwell-contact variation pool (`OP0–OP3`, `S4`), path-gated dueling neural operator selection (`S5`), and final-candidate relocation/KPI verification (`S6/S8`).
+1. **Deterministic Chronological Evaluator & Two-Pass Water-Filling Allocator (`Algorithm 1`)**  
+   Exact conflict arbitration under lexicographic priority $\rho_k = (t_k^+, -\zeta_k, k)$ (Eq. 3), two-pass residual capacity redistribution satisfying the work-conserving property (Proposition 1), independent terminal-grid and floating-lane caps (Eqs. 10–12), chronological battery SoC enforcement (Eqs. 7–8), and two-tier time-of-use (TOU) tariff accounting (Eq. 6).
+2. **DAG-MOEA (`Algorithms 2 & 3`)**  
+   Dwell-aware guided initialization (`S1`), mixed-space decomposition with fixed raw-boundary passenger-impact subproblems (`28/80`) and adaptive SVD-recentered interior directions (`S2–S3`), **signed Tchebycheff scalarization** (Eqs. 25–26) satisfying dominance monotonicity (Proposition 2), dwell-contact variation pool (`OP0–OP3`, `S4`), path-gated dueling neural operator selection (`S5`, Eqs. 36–44), and final-candidate KPI verification and relocation (`S6`, Eqs. 45–47, Algorithm 3).
 3. **Matched Published Baselines, Selector & Allocator Benchmarks, and Exact CP-SAT Model**  
-   Runnable adaptations of C-NSGA-II, IMOPSO, VNS-ZP, DLS-TOU, and AttnDRL (with full tuned configurations including AttnDRL learning rate $\eta = 1\times 10^{-3}$, $d=16$, hidden width 24, 900 updates), eight operator selectors (including UCB1, EXP3, probability matching, linear contextual, shallow MLP, and dueling neural), five slot allocators, eight passenger-weight schemes ($W_0$–$W_7$), and the OR-Tools CP-SAT exact model plus the Appendix C Theorem 2 (`3-PARTITION`, $m=2$) verifier.
+   Runnable adaptations of C-NSGA-II, IMOPSO, VNS-ZP, DLS-TOU, and AttnDRL (with full tuned configurations in Table 6 including AttnDRL learning rate $\eta = 1\times 10^{-3}$, $d=16$, hidden width 24, 900 updates), eight operator selectors (Table 13: UCB1, EXP3, probability matching, linear contextual, shallow MLP, dueling neural, uniform, fixed OP2), five slot allocators (Table 11), eight passenger-weight schemes ($W_0$–$W_7$, Table 23), and the OR-Tools CP-SAT exact scalability model (Table 22) plus the Appendix C Theorem 2 (`3-PARTITION`, $m=2$, Table C.1) verifier.
 4. **Statistical Verification & Consistency Audit**  
-   Exact $2^{10}$ permutation Wilcoxon–Pratt tests, Holm–Bonferroni adjustments, 95% $t$-confidence intervals, Cohen's $d_z$, and automated consistency checks directly from released block-level and summary CSV tables.
+   Exact $2^{10}$ permutation Wilcoxon–Pratt tests, Holm–Bonferroni adjustments, 95% $t$-confidence intervals, Cohen's $d_z$, and automated consistency checks directly from released block-level (`Table A.1`) and summary CSV tables.
 
 ---
 
@@ -40,7 +40,7 @@ pip install -r requirements.txt
 Run the complete verification suite (42 unit tests, exact statistics recomputation, consistency audit, and multi-method smoke benchmark):
 
 ```bash
-# 1. Run all 42 unit tests (Algorithm 3, Propositions 1 & 2, Theorem 2, evaluator & DAG-MOEA)
+# 1. Run all 42 unit tests (Algorithm 1, Propositions 1 & 2, Theorem 2, evaluator & DAG-MOEA)
 python -m unittest discover -s tests -v
 
 # 2. Recompute exact paired Wilcoxon-Pratt, Holm p-values, 95% CIs, and Cohen's d_z from block_means.csv
@@ -59,16 +59,16 @@ python scripts/run_smoke.py
 
 | Manuscript Component | Equation / Algorithm / Table | Code Location |
 |---|---|---|
-| Passenger waiting $f_1$, route weights $q_c$ ($W_0$–$W_7$) | Eq. (1), Section 3.4, Table D.1 | [`src/dag_moea/instances.py`](src/dag_moea/instances.py), [`src/dag_moea/evaluator.py`](src/dag_moea/evaluator.py) |
-| Priority $\rho_k=(t_k^+,-\zeta_k,k)$ & Two-pass WF allocator | Eqs. (2), (7), (8), Algorithm 3, Prop. 2 | [`src/dag_moea/allocator.py`](src/dag_moea/allocator.py) |
-| Chronological SoC, two-tier TOU, peak demand, eligibility | Eqs. (3)–(13), (47), Tables 3–4 | [`src/dag_moea/evaluator.py`](src/dag_moea/evaluator.py), [`configs/scenario_synthetic.yaml`](configs/scenario_synthetic.yaml) |
-| Strong NP-hardness (`3-PARTITION`) & CP-SAT benchmark | Theorem 2, Section 5.6, Appendix C | [`src/dag_moea/exact_cpsat.py`](src/dag_moea/exact_cpsat.py) |
-| Mixed-space decomposition & Signed Tchebycheff | Eqs. (23)–(30), Proposition 1 | [`src/dag_moea/scalarization.py`](src/dag_moea/scalarization.py) |
-| S1 initialization, S4 pool (`OP0–OP3`), S6 relocation | Eqs. (18)–(20), (31)–(33), (45), Alg. 2 | [`src/dag_moea/operators.py`](src/dag_moea/operators.py) |
-| Dueling neural selector, path gate, & 7 alternatives | Eqs. (35)–(42), Section 4.3 | [`src/dag_moea/selector.py`](src/dag_moea/selector.py) |
-| Complete DAG-MOEA & exact evaluation accounting | Algorithm 1, Eq. (17), Table 5 | [`src/dag_moea/solver.py`](src/dag_moea/solver.py), [`configs/dag_moea.yaml`](configs/dag_moea.yaml) |
-| Matched published baselines (incl. AttnDRL $\eta=10^{-3}$) | Section 5.1.3, Table 6 | [`src/dag_moea/baselines.py`](src/dag_moea/baselines.py), [`configs/baselines_tuned.yaml`](configs/baselines_tuned.yaml) |
-| Block-level HV data, exact stats & consistency audit | Sections 5.2–5.6, Appendices A–D | [`data/`](data/), [`analysis/recompute_stats.py`](analysis/recompute_stats.py), [`analysis/audit_tables.py`](analysis/audit_tables.py) |
+| Passenger waiting $f_1$, route weights $q_c$ ($W_0$–$W_7$) | Eqs. (1)–(2), Section 5.6.3, Tables 23 & D.1 | [`src/dag_moea/instances.py`](src/dag_moea/instances.py), [`src/dag_moea/evaluator.py`](src/dag_moea/evaluator.py) |
+| Priority $\rho_k=(t_k^+,-\zeta_k,k)$ & Two-pass WF allocator | Eqs. (3)–(4), (9)–(10), Algorithm 1, Prop. 1, Table 11 | [`src/dag_moea/allocator.py`](src/dag_moea/allocator.py) |
+| Chronological SoC, two-tier TOU, peak demand, eligibility | Eqs. (5)–(12), (49), Tables 1, 3–4 | [`src/dag_moea/evaluator.py`](src/dag_moea/evaluator.py), [`configs/scenario_synthetic.yaml`](configs/scenario_synthetic.yaml) |
+| Strong NP-hardness (`3-PARTITION`) & CP-SAT benchmark | Theorem 2, Corollary 1, Section 5.6.2, Table 22, Appendix C | [`src/dag_moea/exact_cpsat.py`](src/dag_moea/exact_cpsat.py) |
+| Mixed-space decomposition & Signed Tchebycheff | Eqs. (25)–(31), Proposition 2, Table 12 | [`src/dag_moea/scalarization.py`](src/dag_moea/scalarization.py) |
+| S1 initialization, S4 pool (`OP0–OP3`), S6 relocation | Eqs. (21)–(22), (32)–(35), (46)–(47), Algorithm 3 | [`src/dag_moea/operators.py`](src/dag_moea/operators.py) |
+| Dueling neural selector, path gate, & 7 alternatives | Eqs. (36)–(44), Section 4.3, Table 13 | [`src/dag_moea/selector.py`](src/dag_moea/selector.py) |
+| Complete DAG-MOEA & exact evaluation accounting | Algorithm 2, Eq. (18), Table 5 | [`src/dag_moea/solver.py`](src/dag_moea/solver.py), [`configs/dag_moea.yaml`](configs/dag_moea.yaml) |
+| Matched published baselines (incl. AttnDRL $\eta=10^{-3}$) | Section 5.1.3, Tables 6–7, B.2–B.3 | [`src/dag_moea/baselines.py`](src/dag_moea/baselines.py), [`configs/baselines_tuned.yaml`](configs/baselines_tuned.yaml) |
+| Block-level HV data, exact stats & consistency audit | Sections 5.2–5.6, Tables 8–23, Appendices A–D | [`data/`](data/), [`analysis/recompute_stats.py`](analysis/recompute_stats.py), [`analysis/audit_tables.py`](analysis/audit_tables.py) |
 
 ---
 
@@ -82,22 +82,22 @@ PaperCodeBUS/
 │   ├── baselines_tuned.yaml      # Tables 6 & 7 matched baseline configurations
 │   └── city_measured.yaml        # Ningbo, New Taipei, and Ningbo-Measured calibration
 ├── src/dag_moea/
-│   ├── allocator.py              # Algorithm 3 two-pass WF + 4 alternative allocators
-│   ├── evaluator.py              # Deterministic chronological evaluator (Eqs. 1-13, 47)
+│   ├── allocator.py              # Algorithm 1 two-pass WF + 4 alternative allocators
+│   ├── evaluator.py              # Deterministic chronological evaluator (Eqs. 1-12, 49)
 │   ├── instances.py              # PCG64 synthetic, q_c (W0-W7), and exact instances
-│   ├── scalarization.py          # Signed Tchebycheff (Prop. 1) & SVD direction recentering
-│   ├── selector.py               # Dueling neural selector (Eqs. 35-42) & 7 alternatives
-│   ├── operators.py              # S1 init, OP0-OP3 variation pool, S6 relocation (Alg. 2)
-│   ├── solver.py                 # Complete DAG-MOEA (Alg. 1) with exact budget tracking
+│   ├── scalarization.py          # Signed Tchebycheff (Prop. 2) & SVD direction recentering
+│   ├── selector.py               # Dueling neural selector (Eqs. 36-44) & 7 alternatives
+│   ├── operators.py              # S1 init, OP0-OP3 variation pool, S6 relocation (Alg. 3)
+│   ├── solver.py                 # Complete DAG-MOEA (Alg. 2) with exact budget tracking
 │   ├── baselines.py              # C-NSGA-II, IMOPSO, VNS-ZP, DLS-TOU, AttnDRL
 │   └── exact_cpsat.py            # OR-Tools CP-SAT model & Theorem 2 m=2 verifier
 ├── data/
-│   ├── block_means.csv           # 10 x 6 paired seed-block pooled HV values
-│   ├── main_summary.csv          # Main held-out comparison summary
-│   ├── operational_summary.csv   # All-run, eligible-only, fallback & per-instance counts
-│   ├── ablation_summary.csv      # 7-arm same-instance ablation summary
-│   ├── city_summary.csv          # 13 x 2 city transfer summary with S & compliance
-│   ├── measured_summary.csv      # Ningbo-Measured 8-method calibrated benchmark
+│   ├── block_means.csv           # 10 x 6 paired seed-block pooled HV values (Table A.1)
+│   ├── main_summary.csv          # Main held-out comparison summary (Tables 8-9)
+│   ├── operational_summary.csv   # All-run, eligible-only, fallback & per-instance counts (Tables 14-16)
+│   ├── ablation_summary.csv      # 7-arm component ablation summary (Table 10)
+│   ├── city_summary.csv          # 13 x 2 city transfer summary with S & compliance (Tables 17-18)
+│   ├── measured_summary.csv      # Ningbo-Measured 8-method calibrated benchmark (Table 20)
 │   └── route_weights_qc.csv      # 12-route passenger weights (Table D.1)
 ├── analysis/
 │   ├── recompute_stats.py        # Exact 2^10 Wilcoxon-Pratt, Holm, 95% t-CI, Cohen's dz
@@ -135,7 +135,7 @@ If you use this code or data in your research, please cite:
 
 ```bibtex
 @article{jiang2026dualbus,
-  title   = {Coordinating passenger service and mobile energy delivery with dual-duty electric buses},
+  title   = {Idle layovers, active chargers: Coordinating passenger service and mobile energy delivery with dual-duty electric buses},
   author  = {Jiang, Wen-Dong and Wu, Zijun and Long, Jiancheng},
   journal = {Transportation Research Part C: Emerging Technologies},
   year    = {2026},

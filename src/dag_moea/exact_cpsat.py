@@ -1,6 +1,6 @@
 """Exact CP-SAT benchmark model and Theorem 2 (3-PARTITION) reduction verifier.
 
-Implements Section 3.6 (Theorem 2), Section 5.6 (Table E5.1), and Appendix C.
+Implements Section 3.5 (Theorem 2, Corollary 1), Section 5.6.2 (Table 22), and Appendix C (Table C.1).
 Uses OR-Tools CP-SAT when installed, and includes a zero-dependency verifier for
 the m = 2 worked 3-PARTITION reduction example in Appendix C.
 """
@@ -109,7 +109,7 @@ def solve_f2_cpsat(inst: ScenarioInstance, time_limit_s: float = 60.0) -> Dict[s
                 z[k, i, t] = model.NewBoolVar(f"z_{k}_{i}_{t}")
             model.Add(sum(z[k, i, t] for t in slots) == y[k, i])
 
-    # Eq. (7): at most one active delivery per bus per slot
+    # Eq. (9): at most one active delivery per bus per slot
     for i in range(m):
         for t in range(T):
             vars_it = [z[k, i, t] for k in range(K) if (k, i, t) in z]

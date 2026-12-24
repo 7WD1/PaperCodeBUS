@@ -1,11 +1,11 @@
-"""Deterministic slot allocator with residual capacity redistribution (Algorithm 3).
+"""Deterministic slot allocator with residual capacity redistribution (Algorithm 1).
 
-Implements Section 3.4 of the manuscript:
+Implements Section 3.3 of the manuscript:
 - Priority key rho_k = (t_k^+, -zeta_k, k) (and sensitivity variants)
-- Pass 1: proportional base share under site cap P^cap (Eq. 2)
-- Pass 2: iterative residual water-filling in priority order (Algorithm 3)
-- Proposition 2 (work-conserving property)
-- Alternative allocators compared in Table E8.1: legacy proportional share,
+- Pass 1: proportional base share under site cap P^cap (Algorithm 1, Pass 1)
+- Pass 2: iterative residual water-filling in priority order (Algorithm 1)
+- Proposition 1 (work-conserving property)
+- Alternative allocators compared in Table 11: one-pass proportional share,
   greedy priority, one-pass proportional + residual priority, two-pass WF,
   and max-min fair water-filling.
 """
@@ -51,7 +51,7 @@ def priority_key(
     zeta: float,
     mode: PriorityMode = PriorityMode.DEADLINE_FIRST,
 ) -> Tuple:
-    """Deterministic lexicographic priority key rho_k (Section 3.4)."""
+    """Deterministic lexicographic priority key rho_k (Section 3.3, Eq. 3)."""
     if mode == PriorityMode.DEADLINE_FIRST:
         return (int(t_plus), -float(zeta), int(k))
     if mode == PriorityMode.DEMAND_FIRST:
@@ -83,7 +83,7 @@ def allocate_slot_energy(
     delta_t_hr : float
         Slot duration delta_t = Delta_t / 60 in hours (5/60 h).
     mode : AllocatorMode
-        Allocation rule (default: TWO_PASS_WF, Algorithm 3).
+        Allocation rule (default: TWO_PASS_WF, Algorithm 1).
     priority_mode : PriorityMode
         Tie-free priority ordering key (default: DEADLINE_FIRST).
     eps_cap : float
@@ -99,7 +99,7 @@ def allocate_slot_energy(
     if not claims:
         return {}, {}
 
-    # Line 1 of Algorithm 3: clamp remaining demand into [0, zeta_k]
+    # Line 1 of Algorithm 1: clamp remaining demand into [0, zeta_k]
     xi: Dict[int, float] = {
         c.k: min(max(float(c.xi), 0.0), float(c.zeta)) for c in claims
     }
@@ -159,7 +159,7 @@ def allocate_slot_energy(
             xi[c.k] = max(0.0, xi[c.k] - d[c.k])
         return d, xi
 
-    # Pass 1: proportional base share (Eq. 2; Lines 2-6b of Algorithm 3)
+    # Pass 1: proportional base share (Algorithm 1, Pass 1)
     total_p = sum(max(0.0, float(c.power_kW)) for c in claims)
     lam = min(1.0, float(p_cap_kW) / total_p) if total_p > 0.0 else 1.0
 
@@ -178,7 +178,7 @@ def allocate_slot_energy(
     if mode == AllocatorMode.PROP_SHARE_LEGACY:
         return d, xi
 
-    # Pass 2: residual redistribution in priority order (Lines 7-18 of Algorithm 3)
+    # Pass 2: residual redistribution in priority order (Algorithm 1, Pass 2)
     max_rounds = 1 if mode == AllocatorMode.PROP_RESIDUAL_SINGLE else 4
     for _ in range(max_rounds):
         used_kW = sum(d[c.k] for c in claims) / scale
