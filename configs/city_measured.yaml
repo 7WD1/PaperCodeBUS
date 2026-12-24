@@ -1,0 +1,61 @@
+# Locally calibrated city transfer cases and Ningbo-Measured real-data case
+city_transfer:
+  ningbo:
+    corridors: 12
+    buses: 40
+    stops: 117
+    horizon: "06:00-23:00"
+    slots: 204
+    serviceable_requests: 62
+    serviceable_demand_S_kWh: 912.6
+    tariff_source: "Zhejiang Provincial DRC general commercial/industrial TOU schedule"
+    currency: "CNY"
+    pi_bus_valley_flat_peak: [0.31, 0.64, 1.08]
+    pi_float_valley_flat: [0.58, 0.64]
+  new_taipei:
+    corridors: 12
+    buses: 40
+    stops: 117
+    horizon: "06:00-23:00"
+    slots: 204
+    serviceable_requests: 68
+    serviceable_demand_S_kWh: 1024.8
+    tariff_source: "Taiwan Power Company (Taipower) 2024 TOU tariff schedule"
+    currency: "TWD"
+    pi_bus_valley_flat_peak: [1.63, 2.45, 3.71]
+    pi_float_valley_flat: [2.10, 2.45]
+
+ningbo_measured:
+  collection_window: "2026-10-01 to 2026-10-14 (14 days)"
+  valid_terminal_layovers: 9642
+  candidate_terminal_arrivals: 11452
+  dwell_median_min: 6.8
+  dwell_iqr_min: [4.1, 10.2]
+  dwell_p90_min: 13.6
+  dwell_ge_5min_share: 0.842
+  depot_charging_sessions: 1126
+  session_energy_mean_kWh: 112.4
+  session_energy_median_kWh: 104.7
+  session_energy_sd_kWh: 38.6
+  avg_charging_power_kW: 82.6
+  peak_charging_power_kW: 90.0
+  propulsion_kWh_per_km: 1.18
+  usable_battery_kWh: 338.0
+  baseline_weight_sum_P: 18240
+  anchored_requests: 800
+  request_lognormal_median_kWh: 16.4
+  request_log_sd: 0.62
+  request_clip_kWh: [6.0, 72.0]
+  serviceable_requests: 158
+  serviceable_demand_S_kWh: 2318.6
+  tariff_bus_CNY_per_kWh: [0.31, 0.64, 1.08]
+  tariff_float_CNY_per_kWh: [0.58, 0.64]
+  c_pk_CNY_per_kW_day: 1.2
+  c_deg_CNY_per_kWh: 0.8
+  out_of_sample_validation:
+    dwell_ks_stat: 0.041
+    dwell_ks_p: 0.46
+    demand_ks_stat: 0.036
+    demand_ks_p: 0.52
+    travel_time_rmse_s: 21.4
+    apc_occupancy_corr: 0.94

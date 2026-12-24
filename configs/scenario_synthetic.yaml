@@ -1,0 +1,75 @@
+# Scenario and evaluator configuration matching Tables 3 and 4 of the manuscript
+network:
+  L_x_km: 20.0
+  L_y_km: 14.0
+  n_D: 6
+  n_H: 8
+  n_R: 12
+  n_S: 117
+
+horizon:
+  t0_op: "06:00"
+  t1_op: "23:00"
+  T: 204
+  delta_t_min: 5
+  delta_t_hr: 0.08333333333333333
+
+fleet:
+  n_I: 40
+  round_trips_range: [9, 12]
+  tau_max: 2
+  terminal_layover_slots: 1
+  dwell_extension_s: 0.0
+  B_kWh: 350.0
+  s0: 0.85
+  s_min: 0.20
+  s_max: 1.00
+  eta_v: 0.92
+  gamma_kWh_per_km: 1.10
+  v_bar_km_per_h: 24.0
+  delta_P_kW: 7.5
+  L: 16
+  P_cap_kW: 150.0
+  P_grid_bus_cap_kW: 150.0
+  P_float_cap_kW: 150.0
+  P_bus_kW: 90.0
+  P_float_kW: 60.0
+  chi_pi: 1.05
+  chi_s: 0.85
+  chi_0: 0.35
+  chi_r: 0.02
+
+requests:
+  n_anchored: 800
+  demand_lognormal_median_kWh: 14.0
+  demand_log_sd: 0.55
+  demand_clip_kWh: [5.0, 65.0]
+  window_lead_slots: [0, 4]
+  window_width_slots: [4, 12]
+
+economics:
+  c_deg_CNY_per_kWh: 0.9
+  c_pk_CNY_per_kW_day: 25.0
+  tariff_two_tier_CNY_per_kWh:
+    # Operating intervals over 06:00-23:00
+    - {start_h: 6,  end_h: 7,  label: "shoulder", pi_bus: 0.65, pi_float: 0.65}
+    - {start_h: 7,  end_h: 11, label: "peak",     pi_bus: 1.15, pi_float: 0.65}
+    - {start_h: 11, end_h: 17, label: "valley",   pi_bus: 0.35, pi_float: 0.55}
+    - {start_h: 17, end_h: 20, label: "peak",     pi_bus: 1.15, pi_float: 0.65}
+    - {start_h: 20, end_h: 23, label: "shoulder", pi_bus: 0.65, pi_float: 0.65}
+
+evaluator:
+  version: "v2"
+  allocator: "two_pass_wf"
+  priority_key: ["t_plus_asc", "zeta_desc", "k_asc"]
+  eps_cap_kW: 1.0e-9
+  eligibility:
+    max_waiting_change_s: 1.0e-8
+    max_cost_ratio: 1.10
+
+seeds:
+  held_out_instances: [20260926, 20260927, 20260928]
+  dev_instances: [20260901, 20260902, 20260903]
+  optimizer_held_out: [10201, 10202, 10203, 10204, 10205, 10206, 10207, 10208, 10209, 10210]
+  optimizer_dev: [10301, 10302]
+  rng_generator: "NumPy PCG64"

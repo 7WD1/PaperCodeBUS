@@ -1,0 +1,8 @@
+arm,hv_mean,hv_sd,igd_mean,delta_hv_pct,delta_igd_pct,delivered_kWh,wait_s,cost_ratio,eligible_of_30,runtime_s_per_1k,holm_p_vs_full
+Full DAG-MOEA,0.7203,0.0096,0.0574,0.00,0.0,1713.8,-15.2,1.060,30,23.3,
+w/o event-guided init.,0.6701,0.0148,0.1048,-6.97,82.6,1592.4,2.1,1.071,26,23.8,0.0059
+w/o mixed-space decomp.,0.6846,0.0139,0.0961,-4.96,67.4,1628.7,-1.4,1.067,27,23.7,0.0059
+w/o adaptive interior dirs,0.6972,0.0127,0.0842,-3.21,46.7,1664.9,-10.6,1.063,29,24.0,0.0059
+w/o bounded neighbor writes,0.6968,0.0131,0.0855,-3.26,49.0,1659.2,-9.8,1.064,28,24.7,0.0059
+w/o guided OP2 insertion,0.6956,0.0134,0.0871,-3.43,51.7,1651.8,-8.7,1.065,27,23.9,0.0059
+w/o neural selector,0.7106,0.0112,0.0688,-1.35,19.9,1690.3,-13.1,1.061,29,23.5,0.0059

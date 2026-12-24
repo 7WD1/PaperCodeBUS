@@ -1,0 +1,6 @@
+numpy>=1.24
+PyYAML>=6.0
+# Optional dependencies for exact CP-SAT benchmarking and plotting
+# ortools>=9.10
+# matplotlib>=3.8
+# pytest>=8.0

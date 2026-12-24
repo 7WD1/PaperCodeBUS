@@ -1,0 +1,13 @@
+name: papercodebus
+channels:
+  - defaults
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy>=1.24
+  - pyyaml>=6.0
+  - pip
+  - pip:
+      - ortools>=9.10
+      - matplotlib>=3.8
+      - pytest>=8.0

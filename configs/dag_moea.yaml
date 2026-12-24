@@ -1,0 +1,115 @@
+# DAG-MOEA configuration matching Table 5 of the revised manuscript
+global:
+  E: 6000
+  E_ver: 1
+  N: 80
+  A_max: 400
+  H_DD: 12
+  T_n: 40
+  report_cap: 200
+  checkpoints: [1200, 3600, 6000]
+
+s1_init:
+  rho_greedy: 0.20
+  q_B: 0.85
+  q_empty: 0.10
+  rho_guided: 0.55
+  q_empty_init: 0.10
+  q_tau_init: 0.25
+  omega_contact: 100.0
+  greedy_discharge_limit_kWh: 105.0
+  w_g: 5
+  ell_g_tight: 14
+  ell_g_wide: 11
+
+s2_replacement:
+  R_nbr: 2
+
+s3_decomposition:
+  scalarization: "signed_tchebycheff"
+  ideal_update_per_gen: true
+  theta_bd: 0.50
+  theta_int: 0.50
+  S_rc: 15
+  q_dir: 0.10
+  n_anc: 24
+  beta_anc: 0.65
+  rho_rc: 0.35
+  alpha_Dir: 18.0
+  zeta_HV: 0.002
+  G_rst: 12
+  n_rst: 6
+  eps_w: 1.0e-12
+  delta_te: 1.0e-4
+  rho_te: 1.0e-5
+  w_comp: 0.40
+  n_seg_rc: 4
+  n_arc_rc: 8
+
+s4_variation:
+  p_pow: 0.30
+  p_pow_gene: 0.18
+  eta_SBX: 10.0
+  sigma_tau: 0.8
+  n_pol: 4
+  q_p: 0.45
+  q_a: 0.35
+  q_tau: 0.20
+  bundle_assign_drop: 0.25
+  n_try: 40
+  e_tok_kWh: 30.0
+  ell_min: 1
+  p_x_OP2: 0.20
+  strength_ordinary: 0.7
+  strength_restart: 1.2
+  composite_drop: 0.30
+
+s5_selector:
+  type: "dueling_neural"
+  d_s: 6
+  d_h: 32
+  b_2: 0.30
+  b_3: 0.20
+  S_stag: 20
+  G_phase: 97
+  beta_Delta: 0.25
+  beta_HV: 0.30
+  r_search: [5.25e7, 5.25e7, 5.25e7]
+  eps_0: 0.30
+  eps_min: 0.15
+  q_steer: 0.80
+  kappa: 2.0
+  r_max: 1.0
+  c_aux: 0.5
+  c_A: 0.85
+  c_N: 0.05
+  r_inv: -0.5
+  C_train: 10000
+  C_start: 64
+  batch_size: 32
+  delta_H: 1.0
+  eta_lr: 2.0e-3
+  momentum: 0.9
+  path_gate_enabled: true
+  class_context_enabled: false
+
+s6_relocation:
+  invocation_mode: "final_verification_only"
+  headroom_band_factor: 0.999
+  max_receiving_events: 4
+
+phase:
+  E_switch: 4000
+  phi_dense: 0.70
+  a_reserve: 64
+  phi_short: 0.15
+  eps_grid: 0.012
+  n_grid_min: 8
+
+s8_verification:
+  C_KPI: 2048
+  d_KPI: 5
+
+guards:
+  eps_alg: 1.0e-9
+  eps_arch: 1.0e-12

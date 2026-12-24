@@ -1,0 +1,62 @@
+# Tuned baseline configurations (matched 24-config protocol on 3 dev instances x 2 seeds)
+# Matches Tables 6 and 7 of the revised manuscript
+tuning_protocol:
+  configurations_per_method: 24
+  dev_instances: [20260901, 20260902, 20260903]
+  dev_seeds: [10301, 10302]
+  eval_budget: 6000
+  selection_criterion: "dev_pooled_hv_mean"
+
+recent_baselines:
+  C-NSGA-II:
+    source: "Zhang et al. (2026)"
+    population: 100
+    clusters_k: 5
+    uniform_crossover_share: 0.40
+    two_point_crossover_share: 0.60
+    late_local_search_trigger_remaining: 0.30
+    power_step_levels: [-2, -1, 1, 2]
+  IMOPSO:
+    source: "Wang et al. (2026)"
+    swarm_size: 100
+    inertia_start: 0.85
+    inertia_end: 0.30
+    c1: 1.6
+    c2: 1.6
+    service_probability: 0.78
+    archive_cap: 200
+    insertion_probability: 0.25
+  VNS-ZP:
+    source: "Cen et al. (2025)"
+    local_search_rounds: 16
+    perturbation_strength: 1.2
+    N1_reassign_count: 24
+    N2_offset_step_effective: 2
+    N3_power_count: 40
+    N3_power_step: 6
+    drop_to_unserved_prob: 0.20
+  DLS-TOU:
+    source: "Lu et al. (2025)"
+    tariff_weight: 0.9
+    distance_weight: 0.8
+    occupancy_weight: 0.02
+    valley_retiming_share: 0.65
+    perturbation_strength: 0.8
+  AttnDRL:
+    source: "Ding et al. (2025)"
+    learning_rate: 1.0e-3
+    attention_width_d: 16
+    hidden_width: 24
+    gradient_updates: 900
+    greedy_episode_share: 0.10
+    infeasible_reward: -6.0
+    learning_rate_sweep: [1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2]
+
+classic_city_methods:
+  NSGA-III: {source: "Deb & Jain (2014)", population: 80, directions: 91, archive_cap: 200}
+  MOEA/D: {source: "Zhang & Li (2007)", N: 80, neighborhood: 20, archive_cap: 200}
+  SPEA2-SDE: {source: "Li et al. (2014b)", offspring: 80, mating_archive: 100, report_cap: 200}
+  MOPSO: {source: "Coello Coello et al. (2004)", swarm: 80, repo_cap: 100, w: 0.6, c1: 1.4, c2: 1.4}
+  ALNS: {source: "Ropke & Pisinger (2006)", initial_solutions: 16, archive_cap: 200}
+  DDQN: {source: "van Hasselt et al. (2016)", gamma: 0.95, hidden: 48, replay: 10000, batch: 32}
+  GARP: {source: "Study-specific control", population: 80, archive_cap: 200, eta_SBX: 10}

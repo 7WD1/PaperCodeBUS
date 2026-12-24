@@ -1,0 +1,7 @@
+method,source,hv_mean,hv_sd,igd_mean,runtime_s_per_1k,holm_p_vs_dag
+DAG-MOEA,This study,0.7203,0.0096,0.0574,23.3,
+C-NSGA-II,Zhang et al. (2026),0.6758,0.0129,0.0932,40.3,0.0049
+IMOPSO,Wang et al. (2026),0.6634,0.0144,0.1026,37.6,0.0049
+VNS-ZP,Cen et al. (2025),0.6492,0.0162,0.1167,30.1,0.0049
+DLS-TOU,Lu et al. (2025),0.6376,0.0181,0.1278,66.9,0.0049
+AttnDRL,Ding et al. (2025),0.6210,0.0227,0.1542,60.4,0.0049
