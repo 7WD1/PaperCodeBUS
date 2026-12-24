@@ -90,16 +90,19 @@ def solve_f2_cpsat(
     T = inst.n_slots
     anchored = [r for r in inst.requests if r.is_anchored]
     usable_int = int(round((inst.s0 - inst.s_min) * inst.B_kWh * scale_int))
-    max_slot_deliv_int = int(round(inst.eta_v * inst.power_from_level(inst.L_max) * inst.delta_t_h * scale_int))
+    step_deliv_int = int(round(inst.eta_v * inst.delta_P_kW * inst.delta_t_h * scale_int))
+    max_slot_deliv_int = step_deliv_int * inst.L_max
     site_cap_deliv_int = int(round(inst.eta_v * inst.P_site_cap_kW * inst.delta_t_h * scale_int))
 
-    y = {}  # request k assigned to bus i
-    z = {}  # bus i active on request k in slot t
-    d = {}  # request-side energy delivered to k by bus i in slot t (scaled by scale_int)
+    y = {}      # request k assigned to bus i
+    p_idx = {}  # request-level discrete dispensing power index p_k in {0, ..., L_max} (Table 1)
+    z = {}      # bus i active on request k in slot t
+    d = {}      # request-side energy delivered to k by bus i in slot t (scaled by scale_int)
 
     for r in anchored:
         k = r.req_id
         dem_int = int(round(r.demand_kWh * scale_int))
+        p_idx[k] = model.NewIntVar(0, inst.L_max, f"p_{k}")
         for i in range(m):
             elig_slots = [t for t in range(r.t_start, r.t_end + 1) if inst.base_dwell_site[i, t] == r.stop_id]
             if not elig_slots:
@@ -110,6 +113,8 @@ def solve_f2_cpsat(
                 d[(k, i, t)] = model.NewIntVar(0, min(dem_int, max_slot_deliv_int), f"d_{k}_{i}_{t}")
                 model.Add(z[(k, i, t)] <= y[(k, i)])
                 model.Add(d[(k, i, t)] <= max_slot_deliv_int * z[(k, i, t)])
+                # Enforce request-level discrete power cap eta_v * (Delta_P * p_k) * delta_t
+                model.Add(d[(k, i, t)] <= step_deliv_int * p_idx[k])
         # At most one assigned bus per request
         if any((k, i) in y for i in range(m)):
             model.Add(sum(y[(k, i)] for i in range(m) if (k, i) in y) <= 1)

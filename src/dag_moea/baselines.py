@@ -210,16 +210,34 @@ def run_imopso(
     n_init = min(swarm_size, max(6, budget // 3))
     n_b, K = inst.n_buses, inst.n_requests
 
-    # k=6 k-means seeding across proximity-biased initial pool
-    raw_pool = [init_proximity_random(inst, rng, q_empty=1.0 - service_prob) for _ in range(n_init)]
-    _ = _simple_kmeans(np.array(raw_pool, dtype=float), min(k_clusters, max(2, n_init // 2)), rng)
+    # k=6 k-means seeding across oversampled proximity-biased pool (Table 6)
+    pool_size = max(n_init * 2, k_clusters * 2)
+    raw_pool = [init_proximity_random(inst, rng, q_empty=1.0 - service_prob) for _ in range(pool_size)]
+    k_eff = min(k_clusters, max(2, pool_size // 2))
+    labels = _simple_kmeans(np.array(raw_pool, dtype=float), k_eff, rng)
+    cluster_buckets: List[List[int]] = []
+    for cid in range(k_eff):
+        idxs = np.where(labels == cid)[0].tolist()
+        if idxs:
+            rng.shuffle(idxs)
+            cluster_buckets.append(idxs)
+    selected_idx: List[int] = []
+    ptr = 0
+    while len(selected_idx) < n_init and cluster_buckets:
+        b = cluster_buckets[ptr % len(cluster_buckets)]
+        if b:
+            selected_idx.append(b.pop())
+            ptr += 1
+        else:
+            cluster_buckets.pop(ptr % len(cluster_buckets))
+    seeded_pool = [raw_pool[idx] for idx in selected_idx]
 
     particles: List[np.ndarray] = []
     vel: List[np.ndarray] = []
     pbest: List[ArchiveEntry] = []
     archive: List[ArchiveEntry] = []
 
-    for x in raw_pool:
+    for x in seeded_pool:
         e = ArchiveEntry(x.copy(), ev.evaluate(x))
         particles.append(x.astype(float))
         vel.append(np.zeros_like(x, dtype=float))
@@ -455,6 +473,8 @@ def run_attndrl(
     W_key = rng.normal(0.0, np.sqrt(1.0 / hidden_dim), size=(hidden_dim, attn_dim))
     W_q1 = rng.normal(0.0, np.sqrt(2.0 / 4.0), size=(4, hidden_dim))
     W_query = rng.normal(0.0, np.sqrt(1.0 / hidden_dim), size=(hidden_dim, attn_dim))
+    n_offsets = 2 * inst.tau_max + 1
+    W_tau = rng.normal(0.0, np.sqrt(1.0 / hidden_dim), size=(hidden_dim, n_offsets))
     unserved_logit = np.array([-0.5], dtype=float)
 
     req_feats = np.zeros((len(anchored), 4), dtype=float)
@@ -466,37 +486,50 @@ def run_attndrl(
             r.stop_id / max(inst.n_sites, 1),
         ]
 
-    # Precompute baseline dwell contacts (for tau=0) to enable fast O(1) infeasible masking
-    dwell0 = inst.base_dwell_site
-    contact_counts: List[np.ndarray] = []
-    for r in anchored:
-        c = np.sum(dwell0[:, r.t_start:r.t_end + 1] == r.stop_id, axis=1)
-        contact_counts.append(c)
-
     rewards_hist: List[float] = []
     archive: List[ArchiveEntry] = []
     fallback: ArchiveEntry | None = None
     n_grad_updates = 0
     inv_sqrt_d = 1.0 / np.sqrt(max(attn_dim, 1))
+    offset_vals = np.arange(-inst.tau_max, inst.tau_max + 1, dtype=int)
 
     while ev.eval_count < budget:
         is_greedy = rng.random() < greedy_share
-        # Encoder forward: Bus features -> hidden_dim (ReLU) -> keys (n_b x attn_dim)
-        h_bus = np.maximum(0.0, bus_raw @ W_enc1 + b_enc1)
+        # Encoder forward: Bus features -> hidden_dim (ReLU) -> keys (n_b x attn_dim) & offset logits
+        z_bus = bus_raw @ W_enc1 + b_enc1
+        h_bus = np.maximum(0.0, z_bus)
         keys = h_bus @ W_key  # (n_b, attn_dim)
+        tau_logits = h_bus @ W_tau  # (n_b, n_offsets)
+
+        # Sample whole-duty offsets tau from learned bus policy head and project to headway bounds
+        tau = np.zeros(n_b, dtype=int)
+        tau_probs = np.zeros((n_b, n_offsets), dtype=float)
+        tau_acts = np.zeros(n_b, dtype=int)
+        if inst.tau_max > 0:
+            shifted_l = tau_logits - np.max(tau_logits, axis=1, keepdims=True)
+            exps_t = np.exp(np.clip(shifted_l, -30.0, 0.0))
+            tau_probs = exps_t / np.maximum(np.sum(exps_t, axis=1, keepdims=True), 1e-12)
+            for i in range(n_b):
+                act_t = int(np.argmax(tau_probs[i])) if is_greedy else int(rng.choice(n_offsets, p=tau_probs[i]))
+                tau_acts[i] = act_t
+                tau[i] = int(offset_vals[act_t])
+            tau = inst.project_offsets(tau)
+
+        # Compute offset-dependent dwell contacts so infeasible masking reflects projected dwells
+        dwell_tau = inst.shifted_dwell_site(tau)
 
         # Query forward for all anchored requests: (n_anch, hidden_dim) -> (n_anch, attn_dim)
-        h_req = np.maximum(0.0, req_feats @ W_q1)
+        z_req = req_feats @ W_q1
+        h_req = np.maximum(0.0, z_req)
         queries = h_req @ W_query  # (n_anch, attn_dim)
         raw_scores = (queries @ keys.T) * inv_sqrt_d  # (n_anch, n_b)
 
-        tau = np.zeros(n_b, dtype=int)
         a = np.full(K, -1, dtype=int)
         p = np.zeros(K, dtype=int)
 
         chosen_actions: List[Tuple[int, int, np.ndarray]] = []  # (idx, act, probs)
         for idx, r in enumerate(anchored):
-            cnts = contact_counts[idx]
+            cnts = np.sum(dwell_tau[:, r.t_start:r.t_end + 1] == r.stop_id, axis=1)
             logits = np.full(n_b + 1, -np.inf, dtype=float)
             valid_buses = cnts > 0
             if np.any(valid_buses):
@@ -534,33 +567,61 @@ def run_attndrl(
             reward = infeasible_reward
 
         rewards_hist.append(reward)
-        # Genuine REINFORCE policy-gradient update with median baseline, capped at gradient_updates=900
-        if (not is_greedy) and n_grad_updates < gradient_updates and len(rewards_hist) >= 4 and chosen_actions:
+        # Full REINFORCE backprop through offset head, attention projections, and encoder/query MLPs
+        if (not is_greedy) and n_grad_updates < gradient_updates and len(rewards_hist) >= 4 and (chosen_actions or inst.tau_max > 0):
             baseline = float(np.median(rewards_hist[-64:]))
             adv = float(np.clip(reward - baseline, -2.0, 2.0))
             if abs(adv) > 1e-9:
-                # Subsample up to 48 decision steps per episode for fast exact gradient estimate
-                sample_steps = chosen_actions if len(chosen_actions) <= 48 else [
-                    chosen_actions[int(j)] for j in rng.choice(len(chosen_actions), size=48, replace=False)
-                ]
                 gW_query = np.zeros_like(W_query)
                 gW_key = np.zeros_like(W_key)
+                gW_q1 = np.zeros_like(W_q1)
+                gW_enc1 = np.zeros_like(W_enc1)
+                gb_enc1 = np.zeros_like(b_enc1)
+                gW_tau = np.zeros_like(W_tau)
                 g_unserv = 0.0
-                scale = (lr * adv) / len(sample_steps)
-                for idx, act, probs in sample_steps:
-                    # grad_{logits} log pi(act) = e_act - probs
-                    d_logit = -probs.copy()
-                    d_logit[act] += 1.0
-                    d_bus = d_logit[:n_b] * inv_sqrt_d  # zero on masked (-inf) buses
-                    d_q = d_bus @ keys                  # (attn_dim,)
-                    gW_query += np.outer(h_req[idx], d_q)
-                    gW_key += np.outer(d_bus @ h_bus, queries[idx])
-                    g_unserv += float(d_logit[n_b])
-                W_query += scale * np.clip(gW_query, -5.0, 5.0)
-                W_key += scale * np.clip(gW_key, -5.0, 5.0)
-                unserved_logit[0] += scale * float(np.clip(g_unserv, -5.0, 5.0))
+
+                if chosen_actions:
+                    sample_steps = chosen_actions if len(chosen_actions) <= 48 else [
+                        chosen_actions[int(j)] for j in rng.choice(len(chosen_actions), size=48, replace=False)
+                    ]
+                    inv_steps = 1.0 / len(sample_steps)
+                    for idx, act, probs in sample_steps:
+                        d_logit = -probs.copy()
+                        d_logit[act] += 1.0
+                        d_bus = d_logit[:n_b] * inv_sqrt_d * inv_steps  # (n_b,)
+                        d_q = d_bus @ keys                              # (attn_dim,)
+                        gW_query += np.outer(h_req[idx], d_q)
+                        d_h_req = (W_query @ d_q) * (z_req[idx] > 0.0)
+                        gW_q1 += np.outer(req_feats[idx], d_h_req)
+
+                        d_keys = np.outer(d_bus, queries[idx])          # (n_b, attn_dim)
+                        gW_key += h_bus.T @ d_keys
+                        d_h_bus = (d_keys @ W_key.T) * (z_bus > 0.0)    # (n_b, hidden_dim)
+                        gW_enc1 += bus_raw.T @ d_h_bus
+                        gb_enc1 += np.sum(d_h_bus, axis=0)
+                        g_unserv += float(d_logit[n_b]) * inv_steps
+
+                if inst.tau_max > 0:
+                    d_tau = -tau_probs.copy()
+                    for i in range(n_b):
+                        d_tau[i, tau_acts[i]] += 1.0
+                    d_tau /= max(n_b, 1)
+                    gW_tau += h_bus.T @ d_tau
+                    d_h_bus_t = (d_tau @ W_tau.T) * (z_bus > 0.0)
+                    gW_enc1 += bus_raw.T @ d_h_bus_t
+                    gb_enc1 += np.sum(d_h_bus_t, axis=0)
+
+                step = lr * adv
+                W_query += step * np.clip(gW_query, -5.0, 5.0)
+                W_key += step * np.clip(gW_key, -5.0, 5.0)
+                W_q1 += step * np.clip(gW_q1, -5.0, 5.0)
+                W_enc1 += step * np.clip(gW_enc1, -5.0, 5.0)
+                b_enc1 += step * np.clip(gb_enc1, -5.0, 5.0)
+                W_tau += step * np.clip(gW_tau, -5.0, 5.0)
+                unserved_logit[0] += step * float(np.clip(g_unserv, -5.0, 5.0))
             n_grad_updates += 1
 
     out = _pack_result(ev, archive, fallback)
     out["n_grad_updates"] = n_grad_updates
+    out["final_W_enc1_norm"] = float(np.linalg.norm(W_enc1))
     return out

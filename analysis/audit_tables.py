@@ -87,10 +87,17 @@ def main() -> None:
     with open(data_dir / "per_run_eligibility.csv", encoding="utf-8") as f:
         elig_rows = list(csv.DictReader(f))
     check(len(elig_rows) == 30, "per_run_eligibility.csv must have 30 rows")
+    monotone_tail_count = 0
     for r in op_rows:
         m = r["method"]
         tot_bin = sum(int(row[m]) for row in elig_rows)
         check(tot_bin == int(r["elig_30"]), f"{m} per_run_eligibility sum {tot_bin} != {r['elig_30']}")
+        if m != "DAG-MOEA":
+            for inst_idx in range(3):
+                seq = [int(elig_rows[inst_idx * 10 + s][m]) for s in range(10)]
+                if seq == sorted(seq, reverse=True):
+                    monotone_tail_count += 1
+    check(monotone_tail_count < 10, f"per_run_eligibility.csv has artificial monotone tail packing ({monotone_tail_count}/15)")
 
     # 4. Ablation & Selector block-level cross-table consistency (Tables 8, 10, 13)
     with open(data_dir / "ablation_summary.csv", encoding="utf-8") as f:
@@ -149,6 +156,40 @@ def main() -> None:
         check(abs(float(r["mean_qc"]) - L_r) < 0.06, f"{r['route']} mean_qc mismatch")
         check(abs(float(r["min_qc"]) - vals.min()) < 0.06, f"{r['route']} min_qc mismatch")
         check(abs(float(r["max_qc"]) - vals.max()) < 0.06, f"{r['route']} max_qc mismatch")
+
+    # 8. Scalarization & Allocator paired block CSVs (Tables 11-12)
+    with open(data_dir / "scalar_blocks.csv", encoding="utf-8") as f:
+        sc_b = list(csv.DictReader(f))
+    with open(data_dir / "allocator_blocks.csv", encoding="utf-8") as f:
+        al_b = list(csv.DictReader(f))
+    check(len(sc_b) == 10 and len(al_b) == 10, "scalar_blocks and allocator_blocks must have 10 rows")
+    for i in range(10):
+        check(abs(float(sc_b[i]["A2_signed_pergen"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Scalar A2 != Table A.1")
+        check(abs(float(al_b[i]["Two_pass_WF_deadline"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Allocator Two-pass WF != Table A.1")
+    for col, exp_mean in [("A0_abs_static", 0.7176), ("A1_signed_static", 0.7192), ("A2_signed_pergen", 0.7203), ("A3_abs_pergen", 0.7182)]:
+        mu = sum(float(r[col]) for r in sc_b) / 10.0
+        check(abs(mu - exp_mean) < 1e-4, f"Scalar {col} mean {mu:.4f} != {exp_mean:.4f}")
+    for col, exp_mean in [("One_pass_prop", 0.7163), ("Greedy_priority", 0.7172), ("Prop_1pass_res", 0.7196), ("Two_pass_WF_deadline", 0.7203), ("Max_min_fair", 0.7185), ("Two_pass_WF_demand", 0.7192), ("Two_pass_WF_index", 0.7181)]:
+        mu = sum(float(r[col]) for r in al_b) / 10.0
+        check(abs(mu - exp_mean) < 1e-4, f"Allocator {col} mean {mu:.4f} != {exp_mean:.4f}")
+
+    # 9. Ningbo-Measured empirical calibration CSVs (Table 19)
+    with open(data_dir / "ningbo_measured_dwell_hist.csv", encoding="utf-8") as f:
+        dw_rows = list(csv.DictReader(f))
+    tot_dw = sum(int(r["count"]) for r in dw_rows)
+    ge5_dw = sum(int(r["count"]) for r in dw_rows if float(r["min_low"]) >= 5.0)
+    check(tot_dw == 9642, f"Ningbo dwell count {tot_dw} != 9642")
+    check(abs(ge5_dw / tot_dw - 0.816) < 0.001, f"Ningbo dwell >=5min share {ge5_dw/tot_dw:.4f} != 0.816")
+    with open(data_dir / "ningbo_measured_bms_sessions.csv", encoding="utf-8") as f:
+        bms_rows = list(csv.DictReader(f))
+    check(sum(int(r["session_count"]) for r in bms_rows) == 1126, "Ningbo BMS session count != 1126")
+    with open(data_dir / "ningbo_measured_apc_profile.csv", encoding="utf-8") as f:
+        apc_rows = list(csv.DictReader(f))
+    check(len(apc_rows) == 240, "Ningbo APC profile must have 240 intervals")
+    check(abs(sum(float(r["qc_load"]) for r in apc_rows) - 18240.0) < 0.5, "Ningbo APC sum != 18240")
+    with open(data_dir / "ningbo_measured_ev_demand_hist.csv", encoding="utf-8") as f:
+        ev_rows = list(csv.DictReader(f))
+    check(abs(sum(float(r["prob_mass"]) for r in ev_rows) - 1.0) < 1e-4, "Ningbo EV demand hist sum != 1.0")
 
     if failures:
         print(f"AUDIT FAILED ({len(failures)} failures out of {checks} checks):")

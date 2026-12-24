@@ -184,18 +184,16 @@ def allocate_site_slot(
         h_sum = sum(headroom[c.req_id] for c in eligible)
         if h_sum <= eps_E:
             break
-        res_energy = c_res * factor
+        # Fixed sweep-level residual energy E^res (Algorithm 1, lines 15-20)
+        e_res = c_res * factor
         progressed = False
         for c in eligible:
-            if res_energy <= eps_E:
-                break
-            prop_share = res_energy * (headroom[c.req_id] / h_sum)
-            delta = min(xi[c.req_id], headroom[c.req_id], prop_share, res_energy)
+            prop_share = e_res * (headroom[c.req_id] / h_sum)
+            delta = min(xi[c.req_id], headroom[c.req_id], prop_share)
             if delta > eps_E:
                 d[c.req_id] += delta
                 xi[c.req_id] = max(0.0, xi[c.req_id] - delta)
                 headroom[c.req_id] = max(0.0, headroom[c.req_id] - delta)
-                res_energy = max(0.0, res_energy - delta)
                 progressed = True
         if not progressed:
             break

@@ -9,6 +9,7 @@ import numpy as np
 from .allocator import AllocatorMode, PriorityKeyMode
 from .evaluator import ChronologicalEvaluator, EvaluationResult
 from .instances import ProblemInstance
+from .metrics import hypervolume_3d
 from .operators import (
     composite_perturbation,
     init_event_guided,
@@ -52,6 +53,7 @@ class DAGMOEAConfig:
     use_op2_guided: bool = True
     selector_name: str = "dueling_neural"
     use_path_gate: bool = True
+    lr_selector: float = 2e-3
     phi_dense: float = 0.70
     q_steer: float = 0.80
     kappa: float = 2.0
@@ -143,7 +145,7 @@ class DAGMOEA:
             allocator_mode=self.cfg.allocator_mode,
             priority_mode=self.cfg.priority_mode,
         )
-        scfg = SelectorConfig(use_path_gate=self.cfg.use_path_gate, q_steer=self.cfg.q_steer)
+        scfg = SelectorConfig(use_path_gate=self.cfg.use_path_gate, q_steer=self.cfg.q_steer, lr=self.cfg.lr_selector)
         self.selector: BaseOperatorSelector = build_selector(self.cfg.selector_name, seed=self.cfg.seed, cfg=scfg)
 
     def run(self) -> Dict[str, object]:
@@ -192,6 +194,10 @@ class DAGMOEA:
         ema_gain = np.zeros(N, dtype=float)
         op_counts = np.zeros(4, dtype=int)
         gen = 0
+        r_search = np.array([5.25e7, 5.25e7, 5.25e7], dtype=float)
+        v_search = float(5.25e7 ** 3)
+        ema_hv = 0.0
+        prev_hv = 0.0
 
         # Freeze initial archive extrema z_0, s_0 for static-ideal variant A1
         init_objs = np.array([e.res.objectives for e in archive], dtype=float) if archive else np.array([r.objectives for r in pop_res])
@@ -204,19 +210,28 @@ class DAGMOEA:
             late_phase = self.evaluator.eval_count >= int(cfg.phi_dense * E)
             arch_cap = cfg.archive_cap + (max(64, E - self.evaluator.eval_count) if late_phase else 0)
 
+            arch_objs = np.array([e.res.objectives for e in archive], dtype=float) if archive else np.array([r.objectives for r in pop_res])
             if cfg.ideal_update_per_gen:
-                arch_objs = np.array([e.res.objectives for e in archive], dtype=float) if archive else np.array([r.objectives for r in pop_res])
                 z_g = np.min(arch_objs, axis=0)
                 s_g = np.maximum(np.max(arch_objs, axis=0) - z_g, 1e-9)
             else:
                 z_g, s_g = z_init, s_init
+
+            # Normalized internal search HV (Eq. 36, Table 5: r^search = 5.25e7 * 1_3)
+            raw_hv = hypervolume_3d(arch_objs, r_search)
+            hv_norm = float(np.clip(raw_hv / v_search, 0.0, 1.0))
+            ema_hv = hv_norm if gen == 1 else (0.70 * ema_hv + 0.30 * hv_norm)
+            hv_rel_gain = (hv_norm - prev_hv) / max(prev_hv, 1e-12) if gen > 1 else 1.0
+            prev_hv = hv_norm
 
             g_stored = np.array([
                 scalarize_tchebycheff(pop_res[j].objectives, W[j], z_g, s_g, bool(is_bd[j]), signed=cfg.signed_tcheb)
                 for j in range(N)
             ])
 
-            for i in range(N):
+            # Algorithm 2 line 10: random permutation over subproblems each generation
+            for i in self.rng.permutation(N):
+                i = int(i)
                 if self.evaluator.eval_count >= E - cfg.e_ver:
                     break
 
@@ -227,7 +242,7 @@ class DAGMOEA:
                     eval_frac,
                     float(np.clip(ema_gain[i], -1.0, 1.0)),
                     min(stagnation[i] / 20.0, 1.0),
-                    min(len(archive) / max(cfg.archive_cap, 1), 1.0),
+                    ema_hv,
                     disp,
                     (gen % 97) / 97.0,
                 ], dtype=float)
@@ -272,6 +287,8 @@ class DAGMOEA:
                 entry = ArchiveEntry(child.copy(), res)
                 admitted = False
                 n_rep = 0
+                # Snapshot pre-replacement scalar value for subproblem i (Algorithm 2 lines 20-23, Eq. 40)
+                g_prev_i = float(g_stored[i])
 
                 if res.feasible:
                     all_admissible.append(entry)
@@ -292,11 +309,11 @@ class DAGMOEA:
                             if n_rep >= cfg.r_nbr:
                                 break
 
-                # Immediate reward using frozen stored reference (Eq. 40)
+                # Immediate reward using pre-replacement g_prev_i (Eqs. 40-41)
                 if res.feasible:
                     g_child_i = scalarize_tchebycheff(res.objectives, W[i], z_g, s_g, bool(is_bd[i]), signed=cfg.signed_tcheb)
-                    delta_te = (g_stored[i] - g_child_i) / (abs(g_stored[i]) + 1e-9)
-                    if g_child_i < g_stored[i] - 1e-12:
+                    delta_te = (g_prev_i - g_child_i) / (abs(g_prev_i) + 1e-9)
+                    if g_child_i < g_prev_i - 1e-12:
                         stagnation[i] = 0
                     else:
                         stagnation[i] += 1
@@ -311,8 +328,9 @@ class DAGMOEA:
 
                 self.selector.observe(state, action, reward, path_eligible=path_eligible)
 
-            # Periodic SVD recentering (Eqs. 28-32) and archive-seeded restarts
-            if cfg.use_adaptive_dirs and (gen % cfg.g_rst == 0) and len(archive) >= 8:
+            # Periodic SVD recentering (Eqs. 28-32) and HV-stall-gated archive-seeded restarts
+            hv_stalled = (hv_rel_gain < 0.002)
+            if cfg.use_adaptive_dirs and (gen % cfg.g_rst == 0) and hv_stalled and len(archive) >= 8:
                 in_indices = [j for j in range(N) if (not is_bd[j]) and stagnation[j] >= cfg.s_rc]
                 if in_indices:
                     in_indices.sort(key=lambda j: abs(W[j, 0] - W[j, 1]), reverse=True)
@@ -345,7 +363,7 @@ class DAGMOEA:
             scales = np.maximum(np.max(np.abs(kpis), axis=0), 1e-9)
             scores = np.mean(kpis / scales, axis=1)
             x_ver = kpi_buffer[int(np.argmin(scores))].x
-            x_rel = s6_relocation_screen(x_ver, self.inst)
+            x_rel = s6_relocation_screen(x_ver, self.inst, rng=self.rng)
             ver_res = self.evaluator.evaluate(x_rel)
             if ver_res.feasible:
                 e_ver = ArchiveEntry(x_rel.copy(), ver_res)

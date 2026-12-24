@@ -19,10 +19,12 @@ from .evaluator import ChronologicalEvaluator, EvaluationResult
 from .instances import (
     ChargingRequest,
     ProblemInstance,
+    generate_city_instance,
     generate_exact_instance,
     generate_ningbo_measured_instance,
     generate_synthetic_instance,
 )
+from .metrics import hypervolume_3d, igd, nondominated_mask, pooled_normalize
 from .scalarization import (
     compute_neighborhoods,
     das_dennis_directions,

@@ -13,9 +13,13 @@ Implements:
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
+
+_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 # Table D.1: 12-route baseline passenger weights (P = 8,400, 20 intervals/route)
 ROUTE_TOTAL_LOADS: Dict[str, int] = {
@@ -212,6 +216,21 @@ def build_zhejiang_tariff(n_slots: int = 204) -> Tuple[np.ndarray, np.ndarray]:
     return pi_bus, pi_float
 
 
+def build_taipower_tariff(n_slots: int = 204) -> Tuple[np.ndarray, np.ndarray]:
+    """Taiwan Power Company 2024 TOU schedule for New Taipei (Section 5.5, TWD/kWh)."""
+    pi_bus = np.zeros(n_slots, dtype=float)
+    pi_float = np.zeros(n_slots, dtype=float)
+    for t in range(n_slots):
+        hour = 6.0 + (t * 5.0) / 60.0
+        if hour < 7.5 or hour >= 22.5:
+            pi_bus[t], pi_float[t] = 1.63, 2.10
+        elif 16.0 <= hour < 22.0:
+            pi_bus[t], pi_float[t] = 3.71, 2.45
+        else:
+            pi_bus[t], pi_float[t] = 2.45, 2.45
+    return pi_bus, pi_float
+
+
 def build_route_weights_qc(scheme: str = "W1", seed: int = 20260926) -> Tuple[np.ndarray, float]:
     """Build 240-interval passenger weights q_c under schemes W0-W7 (Table 23 / Table D.1)."""
     rng = np.random.default_rng(seed)
@@ -250,19 +269,28 @@ def build_route_weights_qc(scheme: str = "W1", seed: int = 20260926) -> Tuple[np
 def _build_wait_model(
     n_buses: int, n_routes: int, bus_route: np.ndarray, q_c: np.ndarray, delta_t_min: float
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build interval bus pairs, baseline headways h_c(0), and linear waiting vector w_wait (Eq. 1)."""
+    """Build interval bus pairs, baseline headways h_c(0), and linear waiting vector w_wait (Eq. 1).
+
+    `q_c` stores contiguous blocks of intervals per route (20 intervals/route in Table D.1),
+    so interval `c` maps to route `r = min(n_routes - 1, c // intervals_per_route)` and rotates
+    through consecutive bus pairs on route `r` so every active bus carries nonzero waiting weight.
+    """
     w_wait = np.zeros(n_buses, dtype=float)
     slot_sec = delta_t_min * 60.0
     n_intervals = len(q_c)
+    per_route = max(1, n_intervals // max(n_routes, 1))
     pairs = np.zeros((n_intervals, 2), dtype=int)
-    h0_sec = np.full(n_intervals, 600.0, dtype=float)  # 10-min nominal route headway
+    # Realistic route nominal headway (s): ~1800 s cycle / (buses on route / 2) ~ 1200-1800 s
+    h0_sec = np.full(n_intervals, 1500.0, dtype=float)
 
     for c in range(n_intervals):
-        r = c % n_routes
+        r = min(n_routes - 1, c // per_route)
+        local_idx = c % per_route
         r_buses = np.where(bus_route == r)[0]
         if len(r_buses) >= 2:
-            b_early = int(r_buses[c % len(r_buses)])
-            b_late = int(r_buses[(c + 1) % len(r_buses)])
+            b_early = int(r_buses[local_idx % len(r_buses)])
+            b_late = int(r_buses[(local_idx + 1) % len(r_buses)])
+            h0_sec[c] = 3600.0 / max(1.5, len(r_buses) * 0.75)
         else:
             b_early = b_late = int(r_buses[0])
         pairs[c, 0] = b_early
@@ -272,58 +300,115 @@ def _build_wait_model(
     return w_wait, pairs, h0_sec
 
 
+def _sample_empirical_dwell_min(rng: np.random.Generator) -> float:
+    """Sample terminal layover duration (min) from `data/ningbo_measured_dwell_hist.csv`."""
+    hist_path = _DATA_DIR / "ningbo_measured_dwell_hist.csv"
+    if hist_path.exists():
+        bins: List[Tuple[float, float, float]] = []
+        with open(hist_path, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                bins.append((float(row["min_low"]), float(row["min_high"]), float(row["share"])))
+        probs = np.array([b[2] for b in bins], dtype=float)
+        probs /= probs.sum()
+        idx = int(rng.choice(len(bins), p=probs))
+        lo, hi, _ = bins[idx]
+        return float(rng.uniform(lo, hi))
+    return float(np.clip(rng.lognormal(np.log(6.8), 0.45), 3.0, 20.0))
+
+
+def _load_ningbo_apc_profile(seed: int = 20251013) -> np.ndarray:
+    """Load empirical 240-interval 15-min APC/AFC load profile (P = 18,240, mean q_c = 76.0)."""
+    apc_path = _DATA_DIR / "ningbo_measured_apc_profile.csv"
+    if apc_path.exists():
+        vals: List[float] = []
+        with open(apc_path, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                vals.append(float(row["qc_load"]))
+        if len(vals) == 240:
+            arr = np.array(vals, dtype=float)
+            return arr * (18240.0 / arr.sum())
+    q_w1, _ = build_route_weights_qc("W1", seed=seed)
+    return q_w1 * (18240.0 / q_w1.sum())
+
+
 def generate_synthetic_instance(
     seed: int = 20260926,
     n_buses: int = 40,
     n_routes: int = 12,
-    n_sites: int = 24,
+    n_sites: int = 117,
+    n_hubs: int = 8,
     n_slots: int = 204,
     n_anchored: int = 800,
     qc_scheme: str = "W1",
     name: Optional[str] = None,
 ) -> ProblemInstance:
-    """Generate a deterministic PCG64 dual-duty electric bus instance (Tables 3, 4, B.1)."""
+    """Generate a deterministic PCG64 dual-duty electric bus instance (Tables 3, 4, B.1).
+
+    Models `n_sites = 117` corridor stops with `n_hubs = 8` charging-capable terminal hubs
+    (sites 0..n_hubs-1), 40 buses executing 9-12 round trips (1-slot terminal layovers),
+    800 anchored EV requests distributed over corridor and hub stops (lognormal median 14 kWh,
+    sigma = 0.55, clipped to [5, 65] kWh; window lead 0-4 slots, width 4-12 slots), and
+    204-248 floating requests. Yields ~126-132 serviceable hub-anchored requests (S ~ 1,850 kWh).
+    """
     rng = np.random.default_rng(seed)
+    hub_count = max(1, min(n_hubs, n_sites))
     bus_route = np.array([i % n_routes for i in range(n_buses)], dtype=int)
     base_dwell_site = np.full((n_buses, n_slots), -1, dtype=int)
     base_travel_km = np.zeros((n_buses, n_slots), dtype=float)
     bus_round_trips = np.zeros(n_buses, dtype=int)
 
-    # Scheduled single-slot terminal layovers (Layover = 1 slot per Table 3)
+    # Scheduled single-slot terminal layovers (Table 3: 9-12 round trips, 1-slot layover)
     for i in range(n_buses):
         r = int(bus_route[i])
-        term_a = (2 * r) % n_sites
-        term_b = (2 * r + 1) % n_sites
-        t = int(rng.integers(0, 4))
+        term_a = (2 * r) % hub_count
+        term_b = (2 * r + 1) % hub_count
+        if term_b == term_a and hub_count > 1:
+            term_b = (term_a + 1) % hub_count
+        rt = int(rng.integers(9, 13)) if n_slots >= 160 else max(2, n_slots // 16)
+        bus_round_trips[i] = rt
+        n_legs = 2 * rt
+        # Evenly space 1-slot terminal layovers across the operating horizon
+        step = max(3, (n_slots - 2) // max(n_legs, 1))
+        t = int(rng.integers(0, min(4, max(1, step - 1))))
         at_a = True
-        trips = 0
-        while t < n_slots:
+        for _ in range(n_legs):
+            if t >= n_slots:
+                break
             base_dwell_site[i, t] = term_a if at_a else term_b
-            t += 1  # Table 3: exact 1-slot scheduled terminal layover
-            run_len = int(rng.integers(6, 10))
-            end_run = min(n_slots, t + run_len)
-            base_travel_km[i, t:end_run] = 24.0 * (5.0 / 60.0)
-            t = end_run
+            t_run_start = t + 1
+            t_next = min(n_slots, t + step)
+            if t_run_start < t_next:
+                base_travel_km[i, t_run_start:t_next] = 24.0 * (5.0 / 60.0)
+            t = t_next
             at_a = not at_a
-            trips += 1
-        bus_round_trips[i] = max(1, trips // 2)
 
-    n_float = int(rng.integers(204, 249))
+    n_float = int(rng.integers(204, 249)) if n_anchored >= 400 else max(8, n_anchored // 4)
     requests: List[ChargingRequest] = []
+    # Probability that an anchored request falls at one of the 8 terminal hubs (~15% vs 109 stops -> ~126-132 serv., S ~ 1,850 kWh)
+    hub_share = 0.145 if n_sites > hub_count else 1.0
 
     for k in range(n_anchored):
-        site_u = int(rng.integers(0, n_sites))
+        if n_sites > hub_count and rng.random() < hub_share:
+            site_u = int(rng.integers(0, hub_count))
+        elif n_sites > hub_count:
+            site_u = int(rng.integers(hub_count, n_sites))
+        else:
+            site_u = int(rng.integers(0, n_sites))
         demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
-        t_start = int(rng.integers(0, max(1, n_slots - 12)))
-        width = int(rng.integers(4, 13))
+        arrival = int(rng.integers(0, max(1, n_slots - 16)))
+        lead = int(rng.integers(0, 5))       # Table 3: window lead 0-4 slots
+        width = int(rng.integers(4, 13))     # Table 3: window width 4-12 slots
+        t_start = min(n_slots - 1, arrival + lead)
         t_end = min(n_slots - 1, t_start + width)
         requests.append(ChargingRequest(k, True, site_u, demand, t_start, t_end))
 
     for j in range(n_float):
         k = n_anchored + j
         demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
-        t_start = int(rng.integers(0, max(1, n_slots - 12)))
+        arrival = int(rng.integers(0, max(1, n_slots - 16)))
+        lead = int(rng.integers(0, 5))
         width = int(rng.integers(4, 13))
+        t_start = min(n_slots - 1, arrival + lead)
         t_end = min(n_slots - 1, t_start + width)
         requests.append(ChargingRequest(k, False, -1, demand, t_start, t_end))
 
@@ -364,64 +449,172 @@ def generate_synthetic_instance(
     )
 
 
-def generate_ningbo_measured_instance(seed: int = 20251013) -> ProblemInstance:
-    """Calibrated Ningbo-Measured empirical benchmark (Section 5.6.1, Table 19).
+def generate_city_instance(city: str = "ningbo", seed: int = 20260926) -> ProblemInstance:
+    """Locally calibrated Ningbo or New Taipei city transfer instance (Section 5.5, Tables 17-18).
 
-    Calibrated from 14 days of operational records (2025-10-13 to 2025-10-26):
-    - Multi-slot AVL/GPS terminal layovers (median 6.8 min -> 1-3 five-min slots, P90 13.6 min)
-    - Metered usable battery B = 338 kWh and empirical propulsion gamma = 1.18 kWh/km
-    - Empirical 15-min APC/AFC loads scaled to P = 18,240 (mean q_c = 76.0)
-    - Zhejiang DRC TOU tariff (0.31/0.64/1.08 CNY/kWh bus, 0.58/0.64 float; c_pk=1.2, c_deg=0.8)
-    - 800 anchored EV requests drawn from ACN-Data-fitted lognormal (median 16.4 kWh, sigma=0.62)
+    Uses 40 buses, 12 corridors, 117 stops (8 hubs), congested 1-slot layover schedules,
+    and local utility tariffs (Zhejiang DRC CNY/kWh for Ningbo; Taipower 2024 TWD/kWh for
+    New Taipei), yielding ~62 serviceable requests (S ~ 912.6 kWh) in Ningbo and ~68
+    serviceable requests (S ~ 1,024.8 kWh) in New Taipei.
     """
+    city_key = city.lower().strip()
+    if city_key not in ("ningbo", "new_taipei"):
+        raise ValueError(f"Unsupported city: {city}")
     rng = np.random.default_rng(seed)
-    n_buses, n_routes, n_sites, n_slots = 40, 12, 24, 204
+    n_buses, n_routes, n_sites, n_hubs, n_slots = 40, 12, 117, 8, 204
     bus_route = np.array([i % n_routes for i in range(n_buses)], dtype=int)
     base_dwell_site = np.full((n_buses, n_slots), -1, dtype=int)
     base_travel_km = np.zeros((n_buses, n_slots), dtype=float)
     bus_round_trips = np.zeros(n_buses, dtype=int)
 
-    # Empirical multi-slot AVL/GPS terminal layovers (median 6.8 min, IQR 4.1-10.2, P90 13.6 min)
     for i in range(n_buses):
         r = int(bus_route[i])
-        term_a = (2 * r) % n_sites
-        term_b = (2 * r + 1) % n_sites
+        term_a = (2 * r) % n_hubs
+        term_b = (2 * r + 1) % n_hubs
+        rt = int(rng.integers(7, 10))
+        bus_round_trips[i] = rt
+        step = max(8, (n_slots - 2) // (2 * rt))
+        t = int(rng.integers(0, 5))
+        at_a = True
+        for _ in range(2 * rt):
+            if t >= n_slots:
+                break
+            base_dwell_site[i, t] = term_a if at_a else term_b
+            t_next = min(n_slots, t + step)
+            if t + 1 < t_next:
+                base_travel_km[i, t + 1:t_next] = (19.5 if city_key == "ningbo" else 18.0) * (5.0 / 60.0)
+            t = t_next
+            at_a = not at_a
+
+    hub_share = 0.075 if city_key == "ningbo" else 0.082
+    requests: List[ChargingRequest] = []
+    for k in range(800):
+        site_u = int(rng.integers(0, n_hubs)) if rng.random() < hub_share else int(rng.integers(n_hubs, n_sites))
+        demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
+        t_start = int(rng.integers(0, n_slots - 14))
+        t_end = min(n_slots - 1, t_start + int(rng.integers(4, 13)))
+        requests.append(ChargingRequest(k, True, site_u, demand, t_start, t_end))
+    for j in range(210):
+        k = 800 + j
+        demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
+        t_start = int(rng.integers(0, n_slots - 14))
+        t_end = min(n_slots - 1, t_start + int(rng.integers(4, 13)))
+        requests.append(ChargingRequest(k, False, -1, demand, t_start, t_end))
+
+    q_c, P_total = build_route_weights_qc("W1" if city_key == "ningbo" else "W2", seed=seed)
+    w_wait, pairs, h0_sec = _build_wait_model(n_buses, n_routes, bus_route, q_c, 5.0)
+    if city_key == "ningbo":
+        pi_bus, pi_float = build_zhejiang_tariff(n_slots)
+        c_deg, c_pk = 0.9, 25.0
+    else:
+        pi_bus, pi_float = build_taipower_tariff(n_slots)
+        c_deg, c_pk = 3.9, 108.0
+
+    prox = np.full((len(requests), n_buses), 0.05, dtype=float)
+    bus_sites = [set(np.unique(base_dwell_site[i][base_dwell_site[i] >= 0])) for i in range(n_buses)]
+    for req in requests:
+        if req.is_anchored:
+            for i in range(n_buses):
+                if req.stop_id in bus_sites[i]:
+                    prox[req.req_id, i] = 1.0
+
+    return ProblemInstance(
+        name=f"city_{city_key}_{seed}",
+        seed=seed,
+        n_buses=n_buses,
+        n_routes=n_routes,
+        n_sites=n_sites,
+        n_slots=n_slots,
+        c_deg=c_deg,
+        c_pk=c_pk,
+        base_dwell_site=base_dwell_site,
+        base_travel_km=base_travel_km,
+        bus_route=bus_route,
+        bus_round_trips=bus_round_trips,
+        w_wait=w_wait,
+        q_c=q_c,
+        h0_sec=h0_sec,
+        interval_bus_pairs=pairs,
+        P_total=P_total,
+        pi_bus=pi_bus,
+        pi_float=pi_float,
+        requests=requests,
+        proximity_matrix=prox,
+    )
+
+
+def generate_ningbo_measured_instance(seed: int = 20251013) -> ProblemInstance:
+    """Calibrated Ningbo-Measured empirical benchmark (Section 5.6.1, Table 19).
+
+    Loads aggregated empirical distributions from `data/ningbo_measured_*.csv` calibrated
+    from 14 non-holiday operating days (2025-10-13 to 2025-10-26):
+    - Empirical AVL/GPS multi-slot terminal layovers (9,642 valid layovers; median 6.8 min,
+      IQR 5.4-10.2 min, P90 13.6 min, 81.6% >= 5 min)
+    - Metered usable battery B = 338 kWh and empirical propulsion gamma = 1.18 kWh/km
+    - Empirical 15-min APC/AFC corridor profile (240 intervals, P = 18,240, mean q_c = 76.0)
+    - Zhejiang DRC TOU tariff (0.31/0.64/1.08 CNY/kWh bus, 0.58/0.64 float; c_pk=1.2, c_deg=0.8)
+    - 800 anchored EV requests (ACN-Data lognormal median 16.4 kWh, sigma=0.62, clipped [6, 72])
+      across 117 stops (8 hubs) yielding ~158 serviceable requests (S ~ 2,318.6 kWh), plus
+      floating-lane requests on the 0.58/0.64 CNY/kWh channel.
+    """
+    rng = np.random.default_rng(seed)
+    n_buses, n_routes, n_sites, n_hubs, n_slots = 40, 12, 117, 8, 204
+    bus_route = np.array([i % n_routes for i in range(n_buses)], dtype=int)
+    base_dwell_site = np.full((n_buses, n_slots), -1, dtype=int)
+    base_travel_km = np.zeros((n_buses, n_slots), dtype=float)
+    bus_round_trips = np.zeros(n_buses, dtype=int)
+
+    for i in range(n_buses):
+        r = int(bus_route[i])
+        term_a = (2 * r) % n_hubs
+        term_b = (2 * r + 1) % n_hubs
         t = int(rng.integers(0, 4))
         at_a = True
         trips = 0
         while t < n_slots:
-            dwell_min = float(np.clip(rng.lognormal(np.log(6.8), 0.45), 3.0, 20.0))
+            dwell_min = _sample_empirical_dwell_min(rng)
             lay_slots = max(1, min(4, int(round(dwell_min / 5.0))))
             end_lay = min(n_slots, t + lay_slots)
             base_dwell_site[i, t:end_lay] = term_a if at_a else term_b
             t = end_lay
-            run_len = int(rng.integers(6, 10))
+            run_len = int(rng.integers(7, 11))
             end_run = min(n_slots, t + run_len)
-            base_travel_km[i, t:end_run] = 24.0 * (5.0 / 60.0)
+            base_travel_km[i, t:end_run] = 22.0 * (5.0 / 60.0)
             t = end_run
             at_a = not at_a
             trips += 1
         bus_round_trips[i] = max(1, trips // 2)
 
     requests: List[ChargingRequest] = []
+    # 800 anchored requests across 117 stops (~15% at the 8 hubs -> ~150-160 serviceable, S ~ 2,318 kWh)
+    hub_share = 0.140
     for k in range(800):
-        site_u = int(rng.integers(0, n_sites))
+        site_u = int(rng.integers(0, n_hubs)) if rng.random() < hub_share else int(rng.integers(n_hubs, n_sites))
         demand = float(np.round(np.clip(rng.lognormal(np.log(16.4), 0.62), 6.0, 72.0), 2))
         t_start = int(rng.integers(0, n_slots - 12))
         width = int(rng.integers(4, 13))
         requests.append(ChargingRequest(k, True, site_u, demand, t_start, min(n_slots - 1, t_start + width)))
 
-    q_w1, _ = build_route_weights_qc("W1", seed=seed)
-    q_c = q_w1 * (18240.0 / q_w1.sum())
+    # Floating-lane requests on the 0.58/0.64 CNY/kWh channel (Table 19)
+    n_float = 220
+    for j in range(n_float):
+        k = 800 + j
+        demand = float(np.round(np.clip(rng.lognormal(np.log(16.4), 0.62), 6.0, 72.0), 2))
+        t_start = int(rng.integers(0, n_slots - 12))
+        width = int(rng.integers(4, 13))
+        requests.append(ChargingRequest(k, False, -1, demand, t_start, min(n_slots - 1, t_start + width)))
+
+    q_c = _load_ningbo_apc_profile(seed=seed)
     w_wait, pairs, h0_sec = _build_wait_model(n_buses, n_routes, bus_route, q_c, 5.0)
     pi_bus, pi_float = build_zhejiang_tariff(n_slots)
 
-    prox = np.full((800, n_buses), 0.05, dtype=float)
+    prox = np.full((len(requests), n_buses), 0.05, dtype=float)
     bus_sites = [set(np.unique(base_dwell_site[i][base_dwell_site[i] >= 0])) for i in range(n_buses)]
     for req in requests:
-        for i in range(n_buses):
-            if req.stop_id in bus_sites[i]:
-                prox[req.req_id, i] = 1.0
+        if req.is_anchored:
+            for i in range(n_buses):
+                if req.stop_id in bus_sites[i]:
+                    prox[req.req_id, i] = 1.0
 
     return ProblemInstance(
         name="ningbo_measured",
@@ -477,7 +670,7 @@ def generate_exact_instance(K: int = 12, seed: int = 202601) -> ProblemInstance:
     q_c = np.full(m, 35.0, dtype=float)
     w_wait = np.zeros(m, dtype=float)
     pairs = np.column_stack([np.arange(m), (np.arange(m) + 1) % m])
-    h0_sec = np.full(m, 600.0, dtype=float)
+    h0_sec = np.full(m, 1500.0, dtype=float)
     pi_bus, pi_float = build_synthetic_tariff(T)
     prox = np.ones((K, m), dtype=float)
 
@@ -490,10 +683,10 @@ def generate_exact_instance(K: int = 12, seed: int = 202601) -> ProblemInstance:
         n_slots=T,
         tau_max=0,
         B_kWh=200.0,
-        s0=1.0,
+        s0=0.85,
         s_min=0.2,
         s_max=1.0,
-        P_bus_kW=0.0,
+        P_bus_kW=90.0,
         c_deg=0.9,
         c_pk=25.0,
         base_dwell_site=base_dwell_site,

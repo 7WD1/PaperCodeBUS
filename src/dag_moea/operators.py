@@ -10,7 +10,7 @@ Implements Sections 4.1, 4.2, 4.4, and 4.5 (Algorithm 3) of the revised manuscri
 
 from __future__ import annotations
 
-from typing import Dict, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from .instances import ProblemInstance
@@ -289,7 +289,7 @@ def composite_perturbation(
 
     anchored = inst.anchored_indices
     if anchored:
-        n_edit_a = max(1, int(round(p_a * len(anchored) * 0.25)))
+        n_edit_a = max(1, int(round(p_a * len(anchored))))
         for k in rng.choice(anchored, size=min(n_edit_a, len(anchored)), replace=False):
             if rng.random() < 0.30:
                 child[n_b + k] = -1
@@ -299,19 +299,30 @@ def composite_perturbation(
                 child[n_b + k] = int(rng.choice(n_b, p=row / row.sum()))
                 child[n_b + K + k] = max(1, int(child[n_b + K + k]) or int(rng.integers(4, 12)))
 
-        n_edit_p = max(1, int(round(p_p * len(anchored) * 0.25)))
+        n_edit_p = max(1, int(round(p_p * len(anchored))))
         for k in rng.choice(anchored, size=min(n_edit_p, len(anchored)), replace=False):
             if child[n_b + k] >= 0:
                 child[n_b + K + k] = int(np.clip(child[n_b + K + k] + int(rng.choice([-1, 1])), 1, inst.L_max))
     return child
 
 
-def s6_relocation_screen(x: np.ndarray, inst: ProblemInstance) -> np.ndarray:
-    """Algorithm 3: Final-candidate S6 relocation screen (Section 4.5, Eqs. 46-47)."""
+def s6_relocation_screen(
+    x: np.ndarray,
+    inst: ProblemInstance,
+    rng: Optional[np.random.Generator] = None,
+    headroom_band: float = 0.999,
+    max_receivers: int = 4,
+) -> np.ndarray:
+    """Algorithm 3: Final-candidate S6 relocation screen (Section 4.5, Eqs. 46-47).
+
+    Scans overloaded-bus requests in ascending demand order, gathers up to `max_receivers=4`
+    eligible receiving buses satisfying `loads[j] + g <= 0.999 * caps[j]`, and samples one.
+    """
     n_b, K = inst.n_buses, inst.n_requests
     out = x.copy()
     out[:n_b] = inst.project_offsets(out[:n_b])
     dwell = inst.shifted_dwell_site(out[:n_b])
+    local_rng = rng if rng is not None else np.random.default_rng(inst.seed)
 
     caps = np.array([inst.heuristic_headroom(i) for i in range(n_b)], dtype=float)
     loads = np.zeros(n_b, dtype=float)
@@ -328,21 +339,23 @@ def s6_relocation_screen(x: np.ndarray, inst: ProblemInstance) -> np.ndarray:
 
     overloaded = [i for i in range(n_b) if loads[i] > caps[i]]
     for bi in overloaded:
-        for g, r in sorted(bus_reqs[bi], key=lambda pair: -pair[0]):
+        # Algorithm 3: scan requests in ascending demand order
+        for g, r in sorted(bus_reqs[bi], key=lambda pair: (pair[1].demand_kWh, pair[1].req_id)):
             if loads[bi] <= caps[bi]:
                 break
-            best_j, best_slack = -1, -1.0
+            receivers: List[int] = []
             for j in range(n_b):
                 if j == bi:
                     continue
-                slots = _eligible_slots(dwell, inst, j, r.req_id)
-                if len(slots) == 0:
+                if len(_eligible_slots(dwell, inst, j, r.req_id)) == 0:
                     continue
-                slack = caps[j] - (loads[j] + g)
-                if slack >= 0.0 and slack > best_slack:
-                    best_j, best_slack = j, slack
-            if best_j >= 0:
-                out[n_b + r.req_id] = best_j
+                if loads[j] + g <= headroom_band * caps[j]:
+                    receivers.append(j)
+                    if len(receivers) >= max_receivers:
+                        break
+            if receivers:
+                chosen_j = int(local_rng.choice(receivers))
+                out[n_b + r.req_id] = chosen_j
                 loads[bi] -= g
-                loads[best_j] += g
+                loads[chosen_j] += g
     return out

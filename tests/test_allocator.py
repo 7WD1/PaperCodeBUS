@@ -419,6 +419,82 @@ class TestPaperCodeBUS(unittest.TestCase):
         self.assertLessEqual(out["n_grad_updates"], 12)
         self.assertGreater(out["n_grad_updates"], 0)
 
+    # --- Tests 51-58: Cold-Start Audit Regression Tests ---
+    def test_51_symmetric_claims_fixed_sweep_eres_zero_order_bias(self):
+        # Regression test: fixed sweep-level E^res gives bit-identical shares to symmetric unsaturated claims
+        claims = [
+            ActiveClaim(0, 0, 120.0, 0.5, 10, 4),
+            ActiveClaim(1, 1, 120.0, 50.0, 50, 6),
+            ActiveClaim(2, 2, 120.0, 50.0, 50, 8),
+        ]
+        for mode in (AllocatorMode.PROP_RESIDUAL_SINGLE, AllocatorMode.TWO_PASS_WF):
+            d, _ = allocate_site_slot(claims, site_cap_kW=150.0, eta_v=0.92, delta_t_h=5.0 / 60.0, allocator_mode=mode)
+            self.assertAlmostEqual(d[1], d[2], places=10)
+            self.assertAlmostEqual(d[0] + d[1] + d[2], 150.0 * 0.92 * (5.0 / 60.0), places=9)
+
+    def test_52_solver_snapshots_g_prev_before_replacement(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        solver = DAGMOEA(inst, DAGMOEAConfig(budget=60, pop_size=10, t_n=5, seed=10201))
+        out = solver.run()
+        self.assertEqual(out["eval_count"], 60)
+        # Positive delta_te contributions produce continuous rewards distinct from pure c_aux discrete values
+        rewards = [float(item[2]) for item in solver.selector.replay]
+        pure_aux = {0.0, 0.025, 0.050, 0.425, 0.450, 0.475, -0.5}
+        non_pure = [r for r in rewards if all(abs(r - p) > 1e-6 for p in pure_aux)]
+        self.assertGreater(len(non_pure), 0)
+
+    def test_53_s6_relocation_ascending_demand_and_999_band(self):
+        from dag_moea.operators import s6_relocation_screen
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        x = np.zeros(inst.n_buses + 2 * inst.n_requests, dtype=int)
+        x[inst.n_buses:inst.n_buses + inst.n_requests] = 0
+        x[inst.n_buses + inst.n_requests:] = 10
+        x_rel = s6_relocation_screen(x, inst, rng=np.random.default_rng(7))
+        self.assertEqual(len(x_rel), len(x))
+
+    def test_54_exact_3d_hypervolume_analytical(self):
+        from dag_moea.metrics import hypervolume_3d
+        # Single point (0.2, 0.3, 0.4) with ref (1.0, 1.0, 1.0) -> 0.8 * 0.7 * 0.6 = 0.336
+        self.assertAlmostEqual(hypervolume_3d(np.array([[0.2, 0.3, 0.4]]), [1.0, 1.0, 1.0]), 0.336, places=10)
+        # Two points: union volume = 0.5^3 + 0.5^3 - 0.5*0.5*0.2 = 0.20 (Wait: (0.5,0.5,0.5) and (0.2,0.8,0.5) -> z=[0.5,1.0] (dz=0.5), 2D union of (0.5,0.5) and (0.2,0.8) to (1,1) = 0.5*0.5 + 0.3*0.2 = 0.31 -> vol = 0.155)
+        pts = np.array([[0.5, 0.5, 0.5], [0.2, 0.8, 0.5]])
+        self.assertAlmostEqual(hypervolume_3d(pts, [1.0, 1.0, 1.0]), 0.155, places=10)
+
+    def test_55_wait_model_contiguous_routes_zero_dead_buses(self):
+        inst = generate_synthetic_instance(seed=20260926)
+        self.assertEqual(int(np.sum(np.abs(inst.w_wait) < 1e-9)), 0)
+        self.assertEqual(inst.n_sites, 117)
+        self.assertTrue(np.all((inst.bus_round_trips >= 9) & (inst.bus_round_trips <= 12)))
+
+    def test_56_synthetic_serviceable_scale_matches_table_B1(self):
+        inst = generate_synthetic_instance(seed=20260926)
+        ev = ChronologicalEvaluator(inst)
+        self.assertGreater(len(ev.serviceable_ids), 80)
+        self.assertLess(len(ev.serviceable_ids), 180)
+        self.assertGreater(ev.serviceable_total_kWh, 1200.0)
+        self.assertLess(ev.serviceable_total_kWh, 2600.0)
+
+    def test_57_ningbo_measured_and_city_instances_calibrated(self):
+        from dag_moea.instances import generate_city_instance
+        nm = generate_ningbo_measured_instance()
+        ev_nm = ChronologicalEvaluator(nm)
+        self.assertGreater(len(nm.floating_indices), 100)
+        self.assertAlmostEqual(float(nm.q_c.sum()), 18240.0, places=1)
+        self.assertGreater(ev_nm.serviceable_total_kWh, 1600.0)
+        self.assertLess(ev_nm.serviceable_total_kWh, 3200.0)
+        for city in ("ningbo", "new_taipei"):
+            ci = generate_city_instance(city=city)
+            self.assertEqual(ci.n_sites, 117)
+            self.assertGreater(len(ChronologicalEvaluator(ci).serviceable_ids), 30)
+
+    def test_58_attndrl_nonzero_offsets_and_hidden_layer_updates(self):
+        inst = generate_synthetic_instance(seed=20260901, n_buses=12, n_routes=4, n_sites=8, n_hubs=4, n_slots=48, n_anchored=80)
+        out1 = run_attndrl(inst, budget=50, seed=10201, lr=1e-3, attn_dim=16, hidden_dim=24, gradient_updates=20)
+        out0 = run_attndrl(inst, budget=50, seed=10201, lr=0.0, attn_dim=16, hidden_dim=24, gradient_updates=20)
+        self.assertNotAlmostEqual(out1["final_W_enc1_norm"], out0["final_W_enc1_norm"], places=7)
+        # Verify nonzero waiting change is achievable on at least one evaluated/archived policy
+        self.assertTrue(any(abs(x[0]) > 0.0 for x in out1["reporting_front"]))
+
 
 if __name__ == "__main__":
     unittest.main()

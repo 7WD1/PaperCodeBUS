@@ -135,6 +135,22 @@ def main() -> None:
         ["Fixed_OP2", "Uniform", "Prob_matching", "EXP3", "Linear_contextual", "UCB1", "Shallow_MLP_16"],
     )
 
+    scal_blocks = load_block_csv(data_dir / "scalar_blocks.csv")
+    report_paired_table(
+        "Signed vs. Absolute Tchebycheff Scalarization vs A2 (Table 12)",
+        "A2_signed_pergen",
+        scal_blocks,
+        ["A0_abs_static", "A1_signed_static", "A3_abs_pergen"],
+    )
+
+    alloc_blocks = load_block_csv(data_dir / "allocator_blocks.csv")
+    report_paired_table(
+        "Slot Allocator Benchmark vs Two-Pass WF Deadline-First (Table 11)",
+        "Two_pass_WF_deadline",
+        alloc_blocks,
+        ["One_pass_prop", "Greedy_priority", "Prop_1pass_res", "Max_min_fair", "Two_pass_WF_demand", "Two_pass_WF_index"],
+    )
+
 
 if __name__ == "__main__":
     main()
