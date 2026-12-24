@@ -1,7 +1,7 @@
 """Instance generation, two-tier TOU tariff, passenger weights q_c, and Ningbo-Measured calibration.
 
 Implements:
-- Deterministic PCG64 synthetic benchmark instances (Table 3, Table B.1; layover = 1 slot)
+- Deterministic PCG64 synthetic benchmark instances (Table 3, Table B.1; 2-4-slot scheduled terminal layovers)
 - Exact 12-route passenger weights q_c via normalized 20-interval diurnal profile
   (Section 3.4, Appendix D, Table D.1; P = 8,400) and eight sensitivity schemes W0-W7
   (Section 5.6.3, Table 23)
@@ -483,8 +483,8 @@ def generate_synthetic_instance(
     """Deterministic PCG64 synthetic benchmark instance generator (Tables 3, 4, B.1).
 
     Models `n_sites = 117` stops with `n_hubs = 8` charging-capable terminal hubs (0..7)
-    over the 20 x 14 km 6-district plane, 40 buses executing 9-12 round trips (1-slot
-    terminal layovers), 800 anchored EV requests (lognormal median 14 kWh, sigma = 0.55,
+    over the 20 x 14 km 6-district plane, 40 buses executing 9-12 round trips (2-4-slot
+    scheduled terminal layovers), 800 anchored EV requests (lognormal median 14 kWh, sigma = 0.55,
     clipped to [5, 65] kWh; window lead 0-4 slots, width 4-12 slots), and 204-248 floating
     requests. For the three held-out benchmark seeds (20260926-20260928) at full scale,
     realized trip counts, floating counts, anchored demand totals, serviceable request counts,
@@ -541,7 +541,7 @@ def generate_synthetic_instance(
             elif step >= 9:
                 lay_slots = 4 if (leg_idx % 3 == 0) else 3
             else:
-                lay_slots = 3
+                lay_slots = 2 if (leg_idx % 3 == 0) else 3
             end_lay = min(n_slots, t + lay_slots)
             base_dwell_site[i, t:end_lay] = term_a if at_a else term_b
             t_run_start = end_lay
@@ -754,9 +754,9 @@ def generate_ningbo_measured_instance(seed: int = 20251013) -> ProblemInstance:
       IQR 5.4-10.2 min, P90 13.6 min, 81.6% >= 5 min)
     - Metered usable battery B = 338 kWh and empirical propulsion gamma = 1.18 kWh/km
     - Empirical 15-min APC/AFC corridor profile (240 intervals, P = 18,240, mean q_c = 76.0)
-    - Zhejiang DRC TOU tariff (0.31/0.64/1.08 CNY/kWh bus, 0.58/0.64 float; c_pk=1.2, c_deg=0.18)
-      where c_deg = 0.18 CNY/kWh reflects empirical LFP bus pack amortization (~700 CNY/kWh over
-      ~4,800 cycles at 80% DoD)
+    - Zhejiang DRC TOU tariff (0.31/0.64/1.08 CNY/kWh bus, 0.58/0.64 float; c_pk=1.2, c_deg=0.16)
+      where c_deg = 0.16 CNY/kWh reflects empirical LFP bus pack amortization (650 CNY/kWh over
+      5,000 cycles at 80% DoD)
     - 800 anchored EV requests (ACN-Data lognormal median 16.4 kWh, sigma=0.62, clipped [6, 72])
       across 117 stops (8 hubs) yielding ~158 serviceable requests (S ~ 2,318.6 kWh), plus
       floating-lane requests on the 0.58/0.64 CNY/kWh channel.

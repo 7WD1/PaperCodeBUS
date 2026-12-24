@@ -692,6 +692,19 @@ class TestPaperCodeBUS(unittest.TestCase):
             max_row = max(float(r["delivered_kWh"]) for r in rows if int(r["instance_seed"]) == sid)
             self.assertGreater(ub, max_row)
             self.assertGreaterEqual(ge90, 93)
+            # Realized layover runs span Table 3's exact [2, 4] slot range
+            runs = []
+            for i in range(inst.n_buses):
+                c = 0
+                for v in (inst.base_dwell_site[i] >= 0):
+                    if v:
+                        c += 1
+                    elif c > 0:
+                        runs.append(c)
+                        c = 0
+                if c > 0:
+                    runs.append(c)
+            self.assertEqual(set(runs), {2, 3, 4})
 
     def test_70_ningbo_measured_eq6_cost_feasible_and_live_high_delivery(self):
         inst = generate_ningbo_measured_instance(seed=20251013)
@@ -714,9 +727,29 @@ class TestPaperCodeBUS(unittest.TestCase):
             self.assertLess(out["operating_plan"].delivered_serviceable_kWh, 320.0)
 
     def test_72_all_seven_table7_city_baselines_run_and_respect_budget(self):
-        from dag_moea.city_baselines import CITY_BASELINE_REGISTRY
+        from dag_moea.city_baselines import (
+            CITY_BASELINE_REGISTRY,
+            NSGA3Baseline,
+            MOEADBaseline,
+            SPEA2SDEBaseline,
+            MOPSOBaseline,
+            ALNSBaseline,
+            DDQNBaseline,
+            GARPBaseline,
+        )
         inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=16, n_hubs=4, n_slots=36, n_anchored=24)
         self.assertEqual(len(CITY_BASELINE_REGISTRY), 7)
+        # Verify Table 7 / baselines_tuned.yaml default parameter parity
+        self.assertEqual(NSGA3Baseline(inst).mut_rate, 0.05)
+        self.assertEqual(MOEADBaseline(inst).T_nbr, 20)
+        self.assertEqual(SPEA2SDEBaseline(inst).archive_size, 100)
+        self.assertEqual(SPEA2SDEBaseline(inst).mut_rate, 0.05)
+        mopso_def = MOPSOBaseline(inst)
+        self.assertEqual((mopso_def.swarm_size, mopso_def.repo_cap, mopso_def.c1, mopso_def.c2), (80, 100, 1.4, 1.4))
+        self.assertEqual(ALNSBaseline(inst).init_solutions, 16)
+        ddqn_def = DDQNBaseline(inst)
+        self.assertEqual((ddqn_def.hidden_dim, ddqn_def.gamma, ddqn_def.replay_cap, ddqn_def.batch_size), (48, 0.95, 10000, 32))
+        self.assertEqual((GARPBaseline(inst).cx_rate, GARPBaseline(inst).mut_rate), (0.80, 0.05))
         for name, cls in CITY_BASELINE_REGISTRY.items():
             kwargs = {"budget": 40, "seed": 10201}
             if name in ("NSGA-III", "MOEA/D", "SPEA2-SDE", "GARP"):

@@ -70,7 +70,8 @@ class NSGA3Baseline:
         budget: int = 6000,
         pop_size: int = 80,
         H: int = 12,
-        mut_rate: float = 0.08,
+        mut_rate: float = 0.05,
+        eta_sbx: float = 10.0,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
     ) -> None:
@@ -79,6 +80,7 @@ class NSGA3Baseline:
         self.pop_size = pop_size
         self.H = H
         self.mut_rate = mut_rate
+        self.eta_sbx = eta_sbx
         self.rng = np.random.default_rng(seed)
         self.evaluator = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
 
@@ -150,6 +152,7 @@ class MOEADBaseline:
         budget: int = 6000,
         pop_size: int = 80,
         T_nbr: int = 20,
+        nr_cap: int = 2,
         scalarization: str = "tchebycheff",
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
@@ -158,6 +161,7 @@ class MOEADBaseline:
         self.budget = budget
         self.pop_size = pop_size
         self.T_nbr = T_nbr
+        self.nr_cap = nr_cap
         self.scalarization = scalarization
         self.rng = np.random.default_rng(seed)
         self.evaluator = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
@@ -203,7 +207,7 @@ class MOEADBaseline:
                         if self._scalar(res.objectives, W[j], z, s) < self._scalar(pop[j].res.objectives, W[j], z, s):
                             pop[j] = entry
                             replaced += 1
-                            if replaced >= 2:
+                            if replaced >= self.nr_cap:
                                 break
         return _pack_result(self.evaluator, archive, fallback)
 
@@ -216,8 +220,8 @@ class SPEA2SDEBaseline:
         inst: ProblemInstance,
         budget: int = 6000,
         pop_size: int = 80,
-        archive_size: int = 80,
-        mut_rate: float = 0.08,
+        archive_size: int = 100,
+        mut_rate: float = 0.05,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
     ) -> None:
@@ -294,8 +298,11 @@ class MOPSOBaseline:
         self,
         inst: ProblemInstance,
         budget: int = 6000,
-        swarm_size: int = 60,
+        swarm_size: int = 80,
+        repo_cap: int = 100,
         inertia: float = 0.6,
+        c1: float = 1.4,
+        c2: float = 1.4,
         turbulence: float = 0.10,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
@@ -303,13 +310,18 @@ class MOPSOBaseline:
         self.inst = inst
         self.budget = budget
         self.swarm_size = swarm_size
+        self.repo_cap = repo_cap
         self.inertia = inertia
+        self.c1 = c1
+        self.c2 = c2
         self.turbulence = turbulence
         self.rng = np.random.default_rng(seed)
         self.evaluator = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
 
     def run(self) -> Dict[str, object]:
-        pop, archive, fallback = _init_population(self.inst, self.evaluator, self.swarm_size, self.budget, self.rng)
+        pop, archive, fallback = _init_population(
+            self.inst, self.evaluator, self.swarm_size, self.budget, self.rng, archive_cap=self.repo_cap
+        )
         pbest = list(pop)
         vel = [np.zeros_like(e.x, dtype=float) for e in pop]
         while self.evaluator.eval_count < self.budget:
@@ -318,7 +330,11 @@ class MOPSOBaseline:
                     break
                 leader = archive[int(self.rng.integers(0, len(archive)))] if archive else pbest[i]
                 r1, r2 = self.rng.random(), self.rng.random()
-                v = self.inertia * vel[i] + 1.5 * r1 * (pbest[i].x - pop[i].x) + 1.5 * r2 * (leader.x - pop[i].x)
+                v = (
+                    self.inertia * vel[i]
+                    + self.c1 * r1 * (pbest[i].x - pop[i].x)
+                    + self.c2 * r2 * (leader.x - pop[i].x)
+                )
                 vel[i] = np.clip(v, -6.0, 6.0)
                 cand = np.rint(pop[i].x + vel[i]).astype(int)
                 if self.rng.random() < self.turbulence:
@@ -327,7 +343,7 @@ class MOPSOBaseline:
                 entry = ArchiveEntry(cand.copy(), res)
                 pop[i] = entry
                 if res.feasible:
-                    archive, _ = update_nondominated(archive, entry, 200)
+                    archive, _ = update_nondominated(archive, entry, self.repo_cap)
                     if dominates(res.objectives, pbest[i].res.objectives) or (
                         not dominates(pbest[i].res.objectives, res.objectives) and self.rng.random() < 0.5
                     ):
@@ -342,14 +358,16 @@ class ALNSBaseline:
         self,
         inst: ProblemInstance,
         budget: int = 6000,
+        init_solutions: int = 16,
         destroy_frac: float = 0.20,
         reaction: float = 0.2,
-        temp_decay: float = 0.995,
+        temp_decay: float = 0.990,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
     ) -> None:
         self.inst = inst
         self.budget = budget
+        self.init_solutions = init_solutions
         self.destroy_frac = destroy_frac
         self.reaction = reaction
         self.temp_decay = temp_decay
@@ -357,11 +375,10 @@ class ALNSBaseline:
         self.evaluator = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
 
     def run(self) -> Dict[str, object]:
-        x = init_greedy(self.inst, self.rng)
-        res = self.evaluator.evaluate(x)
-        cur = ArchiveEntry(x.copy(), res)
-        archive: List[ArchiveEntry] = [cur] if res.feasible else []
-        fallback = cur
+        init_pop, archive, fallback = _init_population(
+            self.inst, self.evaluator, min(self.init_solutions, self.budget), self.budget, self.rng, archive_cap=200
+        )
+        cur = min(init_pop, key=lambda e: (not e.res.feasible, e.res.f2_unserved_kWh))
 
         weights = np.ones(3, dtype=float)
         temp = 0.25
@@ -420,7 +437,10 @@ class DDQNBaseline:
         inst: ProblemInstance,
         budget: int = 6000,
         lr: float = 1e-3,
-        hidden_dim: int = 64,
+        hidden_dim: int = 48,
+        gamma: float = 0.95,
+        replay_cap: int = 10000,
+        batch_size: int = 32,
         eps_decay: float = 0.995,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
@@ -429,12 +449,15 @@ class DDQNBaseline:
         self.budget = budget
         self.lr = lr
         self.hidden_dim = hidden_dim
+        self.gamma = gamma
+        self.replay_cap = replay_cap
+        self.batch_size = batch_size
         self.eps_decay = eps_decay
         self.rng = np.random.default_rng(seed)
         self.evaluator = ChronologicalEvaluator(inst, allocator_mode=allocator_mode)
 
     def run(self) -> Dict[str, object]:
-        # Online & target linear-hidden Q networks over 4 candidate edit actions
+        # Online & target 1-hidden-layer ReLU Q networks with FIFO experience replay (Table 7)
         d_in = 4
         n_act = 4
         W1 = self.rng.normal(0.0, 0.2, size=(d_in, self.hidden_dim))
@@ -446,11 +469,12 @@ class DDQNBaseline:
         cur = ArchiveEntry(x.copy(), res)
         archive: List[ArchiveEntry] = [cur] if res.feasible else []
         fallback = cur
+        replay: List[Tuple[np.ndarray, int, float, np.ndarray]] = []
         eps = 0.35
         step = 0
 
-        def _q(state: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-            h = np.maximum(0.0, state @ w1)
+        def _q(states: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            h = np.maximum(0.0, states @ w1)
             return h @ w2, h
 
         while self.evaluator.eval_count < self.budget:
@@ -461,7 +485,7 @@ class DDQNBaseline:
                 np.clip(cur.res.cost_ratio - 1.0, -0.5, 1.0),
                 np.clip(cur.res.delta_wait_s / 60.0, -1.0, 1.0),
             ], dtype=float)
-            q_vals, h = _q(s, W1, W2)
+            q_vals, _ = _q(s, W1, W2)
             a = int(self.rng.integers(0, n_act)) if self.rng.random() < eps else int(np.argmax(q_vals))
 
             if a == 0:
@@ -492,15 +516,39 @@ class DDQNBaseline:
                 np.clip(cur.res.cost_ratio - 1.0, -0.5, 1.0),
                 np.clip(cur.res.delta_wait_s / 60.0, -1.0, 1.0),
             ], dtype=float)
-            q_next_online, _ = _q(s_next, W1, W2)
-            a_star = int(np.argmax(q_next_online))
-            q_next_target, _ = _q(s_next, W1_t, W2_t)
-            td_err = float(np.clip(r + 0.90 * q_next_target[a_star] - q_vals[a], -2.0, 2.0))
+            replay.append((s, a, float(r), s_next))
+            if len(replay) > self.replay_cap:
+                replay.pop(0)
 
-            # Gradient update on W2 and W1
-            grad_h = td_err * W2[:, a] * (h > 0)
-            W2[:, a] += self.lr * td_err * h
-            W1 += self.lr * np.outer(s, grad_h)
+            # Mini-batch DDQN update from FIFO experience replay buffer
+            b_sz = min(self.batch_size, len(replay))
+            idxs = self.rng.choice(len(replay), size=b_sz, replace=False)
+            S_b = np.stack([replay[k][0] for k in idxs])
+            A_b = np.array([replay[k][1] for k in idxs], dtype=int)
+            R_b = np.array([replay[k][2] for k in idxs], dtype=float)
+            Sn_b = np.stack([replay[k][3] for k in idxs])
+
+            Q_b, H_b = _q(S_b, W1, W2)
+            Qn_on, _ = _q(Sn_b, W1, W2)
+            A_star = np.argmax(Qn_on, axis=1)
+            Qn_tgt, _ = _q(Sn_b, W1_t, W2_t)
+            td_err = np.clip(
+                R_b + self.gamma * Qn_tgt[np.arange(b_sz), A_star] - Q_b[np.arange(b_sz), A_b],
+                -2.0,
+                2.0,
+            )
+
+            dW2 = np.zeros_like(W2)
+            dW1 = np.zeros_like(W1)
+            for k in range(b_sz):
+                ak = int(A_b[k])
+                err = float(td_err[k])
+                dW2[:, ak] += err * H_b[k]
+                grad_h = err * W2[:, ak] * (H_b[k] > 0)
+                dW1 += np.outer(S_b[k], grad_h)
+            W2 += (self.lr / b_sz) * dW2
+            W1 += (self.lr / b_sz) * dW1
+
             if step % 20 == 0:
                 W1_t, W2_t = W1.copy(), W2.copy()
             eps = max(0.05, eps * self.eps_decay)
@@ -516,8 +564,8 @@ class GARPBaseline:
         inst: ProblemInstance,
         budget: int = 6000,
         pop_size: int = 80,
-        cx_rate: float = 0.85,
-        mut_rate: float = 0.08,
+        cx_rate: float = 0.80,
+        mut_rate: float = 0.05,
         seed: int = 10201,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
     ) -> None:

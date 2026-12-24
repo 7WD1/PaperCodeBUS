@@ -193,12 +193,21 @@ def _run_suite_city(budget: int, pop: int, seed: int) -> Dict[str, object]:
     for city in ("ningbo", "new_taipei"):
         inst = generate_city_instance(city, seed=20260926)
         city_out = {}
-        r_dag = DAGMOEA(inst, DAGMOEAConfig(budget=budget, pop_size=pop, seed=seed)).run()
-        city_out["DAG-MOEA"] = {
-            "delivered_kWh": round(r_dag["operating_plan"].delivered_serviceable_kWh, 2),
-            "delivery_share": round(r_dag["operating_plan"].delivery_share, 4),
-            "eligible": bool(r_dag["eligible"]),
+        primary_runners = {
+            "DAG-MOEA": lambda: DAGMOEA(inst, DAGMOEAConfig(budget=budget, pop_size=pop, seed=seed)).run(),
+            "C-NSGA-II": lambda: run_c_nsga2(inst, budget=budget, pop_size=pop, seed=seed),
+            "IMOPSO": lambda: run_imopso(inst, budget=budget, swarm_size=pop, seed=seed),
+            "VNS-ZP": lambda: run_vns_zp(inst, budget=budget, seed=seed),
+            "DLS-TOU": lambda: run_dls_tou(inst, budget=budget, seed=seed),
+            "AttnDRL": lambda: run_attndrl(inst, budget=budget, seed=seed),
         }
+        for name, fn in primary_runners.items():
+            r = fn()
+            city_out[name] = {
+                "delivered_kWh": round(r["operating_plan"].delivered_serviceable_kWh, 2),
+                "delivery_share": round(r["operating_plan"].delivery_share, 4),
+                "eligible": bool(r["eligible"]),
+            }
         for name, cls in CITY_BASELINE_REGISTRY.items():
             kwargs = {"budget": budget, "seed": seed}
             if name in ("NSGA-III", "MOEA/D", "SPEA2-SDE", "GARP"):
