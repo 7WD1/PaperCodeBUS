@@ -185,7 +185,7 @@ class ChronologicalEvaluator:
 
         bus_grid_kW = np.zeros(T, dtype=float)
         feasible = True
-        mean_price = float(np.mean(inst.pi_bus))
+        median_price = float(np.median(inst.pi_bus))
         site_util_samples: List[float] = []
 
         for t in range(T):
@@ -195,13 +195,13 @@ class ChronologicalEvaluator:
                 feasible = False
                 soc = np.maximum(soc, soc_min)
 
-            # 2) Terminal bus recharge (independent cap P_grid_bus^cap, Eq. 11)
+            # 2) Terminal bus recharge (independent cap P_grid_bus^cap, Section 3.2, Eq. 11)
             site_rechargers: Dict[int, List[int]] = {}
             for i in range(n_b):
                 u = int(dwell_site[i, t])
-                if u >= 0 and (
-                    soc[i] < inst.chi_s * inst.B_kWh
-                    and (inst.pi_bus[t] <= inst.chi_pi * mean_price or soc[i] < 0.35 * inst.B_kWh)
+                if u >= 0 and soc[i] < soc_max - 1e-6 and (
+                    inst.pi_bus[t] <= inst.chi_pi * median_price
+                    or soc[i] < inst.chi_s * inst.B_kWh
                 ):
                     site_rechargers.setdefault(u, []).append(i)
 

@@ -313,7 +313,7 @@ def generate_synthetic_instance(
 
     for k in range(n_anchored):
         site_u = int(rng.integers(0, n_sites))
-        demand = float(np.round(rng.uniform(8.0, 26.0), 2))
+        demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
         t_start = int(rng.integers(0, max(1, n_slots - 12)))
         width = int(rng.integers(4, 13))
         t_end = min(n_slots - 1, t_start + width)
@@ -321,7 +321,7 @@ def generate_synthetic_instance(
 
     for j in range(n_float):
         k = n_anchored + j
-        demand = float(np.round(rng.uniform(10.0, 30.0), 2))
+        demand = float(np.round(np.clip(rng.lognormal(np.log(14.0), 0.55), 5.0, 65.0), 2))
         t_start = int(rng.integers(0, max(1, n_slots - 12)))
         width = int(rng.integers(4, 13))
         t_end = min(n_slots - 1, t_start + width)

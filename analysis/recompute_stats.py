@@ -77,7 +77,7 @@ def load_block_csv(path: Path) -> Dict[str, np.ndarray]:
         reader = csv.DictReader(f)
         for row in reader:
             for k, v in row.items():
-                if k == "seed_block":
+                if k in ("seed_block", "block_seed"):
                     continue
                 cols.setdefault(k, []).append(float(v))
     return {k: np.array(v, dtype=float) for k, v in cols.items()}

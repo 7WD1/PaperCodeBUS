@@ -112,6 +112,8 @@ def main() -> None:
         check(abs(float(ab_b[i]["Full_DAG_MOEA"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Ablation Full block != Table A.1")
         check(abs(float(sel_b[i]["Dueling_neural"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Selector Dueling block != Table A.1")
         check(abs(float(sel_b[i]["Uniform"]) - float(ab_b[i]["wo_neural_selector"])) < 1e-6, "Selector Uniform != Ablation wo_neural_selector")
+    eg_diffs = [float(ab_b[i]["Full_DAG_MOEA"]) - float(ab_b[i]["wo_event_guided"]) for i in range(10)]
+    check(abs(min(eg_diffs) - 0.0245) < 1e-4 and abs(max(eg_diffs) - 0.0693) < 1e-4, f"Ablation event-guided range mismatch: [{min(eg_diffs):.4f}, {max(eg_diffs):.4f}]")
 
     # 5. City transfer summary (Tables 17-18)
     with open(data_dir / "city_summary.csv", encoding="utf-8") as f:
