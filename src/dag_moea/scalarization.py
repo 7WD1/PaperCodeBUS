@@ -1,11 +1,11 @@
-"""Mixed-space decomposition, signed Tchebycheff scalarization, and SVD recentering.
+"""Signed Tchebycheff scalarization and mixed-space decomposition (Section 4.2, Proposition 2).
 
 Implements Section 4.2 of the revised manuscript:
-- Pruned Das-Dennis lattice (H_DD = 12, M = 3 -> 91 directions pruned to N = 80)
+- Pruned Das-Dennis lattice (M=3, H_DD=12 -> 91 vectors -> N=80 retained)
 - Immutable raw-boundary class J_bd = {j: w_{j,1}^{(0)} >= theta_bd} (28/80 = 35%)
 - Signed Tchebycheff scalarization d^s_{j,m}(x) = y_{j,m}(x) - z_{j,m} (Eqs. 25-26)
   satisfying Proposition 2 (dominance monotonicity)
-- Archive-gap SVD recentering of interior directions (Eqs. 27-30)
+- Archive-gap thin-SVD interior direction recentering (Eqs. 28-32)
 """
 
 from __future__ import annotations
@@ -14,161 +14,124 @@ from typing import List, Tuple
 import numpy as np
 
 
-def das_dennis_directions(H: int = 12, M: int = 3, N: int = 80) -> np.ndarray:
-    """Generate M-objective Das-Dennis lattice of resolution H and prune to N directions."""
-    pts: List[List[float]] = []
+def das_dennis_directions(H: int = 12, M: int = 3, N: int = 80, theta_bd: float = 0.50) -> Tuple[np.ndarray, np.ndarray]:
+    """Generate pruned Das-Dennis directions and immutable boundary mask J_bd."""
+    if M != 3:
+        raise ValueError("This implementation targets M=3 objectives.")
+    vecs: List[List[float]] = []
+    for i in range(H + 1):
+        for j in range(H + 1 - i):
+            k = H - i - j
+            vecs.append([i / H, j / H, k / H])
+    W_all = np.array(vecs, dtype=float)  # 91 x 3 for H=12
 
-    def _rec(rem: int, depth: int, curr: List[int]) -> None:
-        if depth == M - 1:
-            pts.append([(v / H) for v in curr + [rem]])
-            return
-        for i in range(rem + 1):
-            _rec(rem - i, depth + 1, curr + [i])
-
-    _rec(H, 0, [])
-    W = np.asarray(pts, dtype=np.float64)
-    if W.shape[0] <= N:
-        return W
-    # Retain raw-boundary directions (w_1 >= 0.5) plus evenly spread interior directions,
-    # keeping exact total N (at N=80, H=12 this retains all 28 boundary + 52 interior = 80).
-    bd_idx = np.where(W[:, 0] >= 0.50 - 1e-12)[0]
-    in_idx = np.where(W[:, 0] < 0.50 - 1e-12)[0]
-    n_bd_keep = min(bd_idx.size, max(1, int(round(0.35 * N))))
-    if N >= 80 and bd_idx.size == 28:
-        n_bd_keep = 28
-    n_in_keep = max(0, N - n_bd_keep)
-    pick_bd = bd_idx[np.linspace(0, bd_idx.size - 1, n_bd_keep, dtype=int)]
-    pick_in = in_idx[np.linspace(0, in_idx.size - 1, n_in_keep, dtype=int)] if n_in_keep > 0 else np.empty(0, dtype=int)
-    chosen = np.concatenate([pick_bd, pick_in])
-    return W[chosen]
-
-
-class SignedTchebycheff:
-    """Mixed-coordinate signed Tchebycheff scalarization (Eqs. 23-24, Proposition 1)."""
-
-    def __init__(
-        self,
-        weights: np.ndarray,
-        theta_bd: float = 0.50,
-        eps_w: float = 1e-12,
-        delta_te: float = 1e-4,
-        rho_te: float = 1e-5,
-        eps_alg: float = 1e-9,
-        signed: bool = True,
-    ) -> None:
-        self.weights = weights.astype(np.float64).copy()
-        self.theta_bd = theta_bd
-        self.eps_w = eps_w
-        self.delta_te = delta_te
-        self.rho_te = rho_te
-        self.eps_alg = eps_alg
-        self.signed = signed
-        # Immutable class membership
-        self.is_boundary = self.weights[:, 0] >= (theta_bd - 1e-12)
-
-    def evaluate(
-        self,
-        f: np.ndarray,
-        j: int,
-        z_g: np.ndarray,
-        s_g: np.ndarray,
-    ) -> float:
-        """Evaluate g_j^{te}(x) under generation-frozen ideal z_g and span s_g."""
-        w = self.weights[j]
-        if self.is_boundary[j]:
-            y = f
-            z = z_g
+    bd_idx = np.where(W_all[:, 0] >= theta_bd - 1e-12)[0]
+    in_idx = np.where(W_all[:, 0] < theta_bd - 1e-12)[0]
+    if len(W_all) <= N:
+        W = W_all
+    else:
+        n_bd_keep = len(bd_idx) if N >= 80 else max(1, min(len(bd_idx), int(round(0.35 * N))))
+        if n_bd_keep < len(bd_idx):
+            keep_bd_pos = np.linspace(0, len(bd_idx) - 1, n_bd_keep, dtype=int)
+            bd_keep = bd_idx[keep_bd_pos]
         else:
-            y = (f - z_g) / np.maximum(s_g, self.eps_alg)
-            z = np.zeros_like(f)
+            bd_keep = bd_idx
+        n_in_keep = max(0, N - len(bd_keep))
+        keep_in_pos = np.linspace(0, len(in_idx) - 1, n_in_keep, dtype=int) if n_in_keep > 0 else np.array([], dtype=int)
+        sel = np.concatenate([bd_keep, in_idx[keep_in_pos]])
+        W = W_all[sel]
 
-        diff = (y - z) if self.signed else np.abs(y - z)
-        w_bar = np.where(w > self.eps_w, w, self.delta_te)
-        pos_mask = w > self.eps_w
-        g_plus = float(np.max(w[pos_mask] * diff[pos_mask])) if np.any(pos_mask) else 0.0
-        return float(np.max(w_bar * diff) + self.rho_te * g_plus)
+    is_boundary = W[:, 0] >= theta_bd - 1e-12
+    return W, is_boundary
 
 
-def _normalize_simplex(v: np.ndarray, eps: float = 1e-9) -> np.ndarray:
-    s = float(np.sum(v))
-    if s <= eps:
-        return np.zeros_like(v)
-    return v / max(s, eps)
+def scalarize_tchebycheff(
+    f: np.ndarray,
+    w: np.ndarray,
+    z_ideal: np.ndarray,
+    spans: np.ndarray,
+    is_boundary: bool,
+    signed: bool = True,
+    eps_w: float = 1e-12,
+    delta_te: float = 1e-4,
+    rho_te: float = 1e-5,
+) -> float:
+    """Mixed-space signed (default) or absolute Tchebycheff scalarization (Eqs. 25-26, Proposition 2)."""
+    if is_boundary:
+        y = f
+        z_ref = z_ideal
+    else:
+        y = (f - z_ideal) / np.maximum(spans, 1e-9)
+        z_ref = np.zeros_like(f)
+
+    diff = (y - z_ref) if signed else np.abs(y - z_ref)
+    w_bar = np.where(w > eps_w, w, delta_te)
+    g_main = float(np.max(w_bar * diff))
+    active = w > eps_w
+    g_plus = float(np.max(w[active] * diff[active])) if np.any(active) else 0.0
+    return g_main + rho_te * g_plus
+
+
+def compute_neighborhoods(W: np.ndarray, T_n: int) -> np.ndarray:
+    """Return (N, T_n) Euclidean nearest-neighbor indices in weight space."""
+    diff = W[:, None, :] - W[None, :, :]
+    dist = np.linalg.norm(diff, axis=2)
+    order = np.argsort(dist, axis=1)
+    return order[:, :min(T_n, len(W))]
 
 
 def recenter_interior_directions(
-    weights: np.ndarray,
+    W: np.ndarray,
     is_boundary: np.ndarray,
-    archive_f: np.ndarray,
-    stagnation: np.ndarray,
+    archive_objs: np.ndarray,
+    eligible_indices: List[int],
     rng: np.random.Generator,
-    S_rc: int = 15,
-    q_dir: float = 0.10,
     n_anc: int = 24,
     beta_anc: float = 0.65,
     rho_rc: float = 0.35,
-    alpha_Dir: float = 18.0,
+    alpha_dir: float = 18.0,
     w_comp: float = 0.40,
     n_seg_rc: int = 4,
-    n_arc_rc: int = 8,
-    eps_arch: float = 1e-12,
-    eps_alg: float = 1e-9,
-) -> List[int]:
-    """Update stagnated interior directions via archive-gap SVD (Eqs. 27-30)."""
-    if archive_f.shape[0] < n_arc_rc:
-        return []
+) -> np.ndarray:
+    """Archive-gap thin-SVD recentering for eligible interior subproblems (Eqs. 28-32)."""
+    W_new = W.copy()
+    if len(archive_objs) < 8 or not eligible_indices:
+        return W_new
 
-    in_idx = np.where(~is_boundary)[0]
-    if in_idx.size == 0:
-        return []
+    z_rc = np.min(archive_objs, axis=0)
+    s_rc = np.maximum(np.max(archive_objs, axis=0) - z_rc, 1e-9)
+    F_hat = (archive_objs - z_rc) / s_rc
 
-    # Quota selected by descending |w_{j,1} - w_{j,2}|
-    quota_n = max(1, int(round(q_dir * weights.shape[0])))
-    order = in_idx[np.argsort(-np.abs(weights[in_idx, 0] - weights[in_idx, 1]))]
-    quota_idx = order[:quota_n]
-    eligible = [int(j) for j in quota_idx if stagnation[j] >= S_rc]
-    if not eligible:
-        return []
+    # Compromise segment prioritization (Eq. 31)
+    seg_mask = F_hat[:, 0] >= (1.0 - w_comp)
+    pts = F_hat[seg_mask] if int(np.sum(seg_mask)) >= n_seg_rc else F_hat
 
-    # Normalize live archive
-    z_rc = np.min(archive_f, axis=0)
-    s_rc = np.maximum(np.max(archive_f, axis=0) - z_rc, eps_arch)
-    f_hat = (archive_f - z_rc) / s_rc
-    centered = f_hat - np.mean(f_hat, axis=0, keepdims=True)
+    # Thin SVD principal front direction (Eq. 29)
+    C = pts - np.mean(pts, axis=0, keepdims=True)
+    _, _, Vt = np.linalg.svd(C, full_matrices=False)
+    v1 = Vt[0]
+    proj = pts @ v1
+    order = np.argsort(proj)
+    mu = proj[order]
+    n_pts = len(mu)
+    gaps = np.zeros(n_pts, dtype=float)
+    for k in range(n_pts):
+        left = (mu[k] - mu[k - 1]) if k > 0 else 0.0
+        right = (mu[k + 1] - mu[k]) if k < n_pts - 1 else 0.0
+        gaps[k] = max(left, right)
 
-    try:
-        _, _, vt = np.linalg.svd(centered, full_matrices=False)
-        v1 = vt[0]
-    except np.linalg.LinAlgError:
-        v1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    top_k = order[np.argsort(-gaps)[:min(n_anc, n_pts)]]
+    anchors = pts[top_k]
+    d_u = anchors / np.maximum(np.sum(anchors, axis=1, keepdims=True), 1e-9)
+    d_bar = np.mean(d_u, axis=0)
+    d_bar = d_bar / max(float(np.sum(d_bar)), 1e-9)
 
-    mu = centered @ v1
-    sort_idx = np.argsort(mu)
-    mu_s = mu[sort_idx]
-    gaps = np.zeros_like(mu_s)
-    if mu_s.size > 1:
-        gaps[0] = mu_s[1] - mu_s[0]
-        gaps[-1] = mu_s[-1] - mu_s[-2]
-        for k in range(1, mu_s.size - 1):
-            gaps[k] = max(mu_s[k] - mu_s[k - 1], mu_s[k + 1] - mu_s[k])
-    gap_scores = np.zeros_like(mu)
-    gap_scores[sort_idx] = gaps
-
-    seg_mask = f_hat[:, 0] >= (1.0 - w_comp)
-    seg_indices = np.where(seg_mask)[0]
-    pool = seg_indices if seg_indices.size >= n_seg_rc else np.arange(archive_f.shape[0])
-    anc_order = pool[np.argsort(-gap_scores[pool])]
-    anchors = anc_order[:n_anc]
-    if anchors.size < n_anc:
-        rest = [u for u in np.argsort(-gap_scores) if u not in set(anchors.tolist())]
-        anchors = np.concatenate([anchors, np.asarray(rest[: n_anc - anchors.size], dtype=int)])
-
-    d_u = np.array([_normalize_simplex(f_hat[u], eps_alg) for u in anchors])
-    d_bar = _normalize_simplex(np.mean(d_u, axis=0), eps_alg)
-
-    for j in eligible:
-        xi_j = rng.dirichlet(np.full(weights.shape[1], alpha_Dir))
-        v_j = _normalize_simplex(beta_anc * d_bar + (1.0 - beta_anc) * xi_j, eps_alg)
-        weights[j] = _normalize_simplex((1.0 - rho_rc) * weights[j] + rho_rc * v_j, eps_alg)
-
-    return eligible
+    for j in eligible_indices:
+        if is_boundary[j]:
+            continue  # Boundary directions are immutable
+        xi = rng.dirichlet(np.full(3, alpha_dir))
+        v_j = beta_anc * d_bar + (1.0 - beta_anc) * xi
+        v_j = v_j / max(float(np.sum(v_j)), 1e-9)
+        w_upd = (1.0 - rho_rc) * W_new[j] + rho_rc * v_j
+        W_new[j] = w_upd / max(float(np.sum(w_upd)), 1e-9)
+    return W_new

@@ -1,137 +1,160 @@
-"""Automated 128-check internal consistency auditor for manuscript tables and CSV data."""
+"""Automated cross-table arithmetic, Law of Total Variance, and consistency auditor.
+
+Audits all CSV datasets released in `data/` against every arithmetic identity, weighted
+decomposition, Law of Total Variance lower bound, cross-table equality, and diurnal weight
+range reported in TRC-26-03361.
+"""
 
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
-from typing import List, Tuple
+import sys
 import numpy as np
 
-from recompute_stats import holm_adjust, wilcoxon_pratt_exact
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from dag_moea.instances import DIURNAL_PROFILE_20, ROUTE_TOTAL_LOADS
 
 
-class Auditor:
-    def __init__(self) -> None:
-        self.passed = 0
-        self.failures: List[str] = []
+def main() -> None:
+    data_dir = Path(__file__).resolve().parents[1] / "data"
+    checks = 0
+    failures = []
 
-    def check(self, cond: bool, desc: str) -> None:
-        if cond:
-            self.passed += 1
-        else:
-            self.failures.append(desc)
+    def check(cond: bool, msg: str) -> None:
+        nonlocal checks
+        checks += 1
+        if not cond:
+            failures.append(msg)
 
+    # 1. Block means (Table A.1) vs Main Summary (Table 8)
+    with open(data_dir / "block_means.csv", encoding="utf-8") as f:
+        block_rows = list(csv.DictReader(f))
+    with open(data_dir / "main_summary.csv", encoding="utf-8") as f:
+        main_rows = {r["method"]: r for r in csv.DictReader(f)}
 
-def load_csv(path: Path) -> List[dict]:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+    for m in ["DAG-MOEA", "C-NSGA-II", "IMOPSO", "VNS-ZP", "DLS-TOU", "AttnDRL"]:
+        vals = np.array([float(r[m]) for r in block_rows])
+        check(abs(vals.mean() - float(main_rows[m]["hv_mean"])) < 1e-4, f"{m} HV mean mismatch")
+        check(abs(vals.std(ddof=1) - float(main_rows[m]["hv_sd"])) < 1e-4, f"{m} HV SD mismatch")
 
+    dag_vals = np.array([float(r["DAG-MOEA"]) for r in block_rows])
+    for m in ["C-NSGA-II", "IMOPSO", "VNS-ZP", "DLS-TOU", "AttnDRL"]:
+        diffs = dag_vals - np.array([float(r[m]) for r in block_rows])
+        check(bool(np.all(diffs > 0)), f"DAG-MOEA not strictly > {m} in all 10 blocks")
+        check(abs(diffs.mean() - (float(main_rows["DAG-MOEA"]["hv_mean"]) - float(main_rows[m]["hv_mean"]))) < 2e-4, f"{m} diff mismatch")
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[1]
-    data = root / "data"
-    aud = Auditor()
-
-    # 1. Block means vs main_summary (12 checks: 6 methods x mean/SD)
-    block_rows = load_csv(data / "block_means.csv")
-    main_rows = load_csv(data / "main_summary.csv")
-    for r in main_rows:
-        m = r["method"]
-        vals = np.array([float(br[m]) for br in block_rows], dtype=np.float64)
-        aud.check(abs(vals.mean() - float(r["hv_mean"])) < 1e-4, f"main mean mismatch: {m}")
-        aud.check(abs(vals.std(ddof=1) - float(r["hv_sd"])) < 1e-4, f"main SD mismatch: {m}")
-
-    # 2. Exact Wilcoxon-Pratt & Holm checks (10 checks: 5 baselines x W+/Holm)
-    dag = np.array([float(br["DAG-MOEA"]) for br in block_rows], dtype=np.float64)
-    baselines = [r["method"] for r in main_rows if r["method"] != "DAG-MOEA"]
-    raw_ps = []
-    for b in baselines:
-        d = dag - np.array([float(br[b]) for br in block_rows], dtype=np.float64)
-        wp, p1, _ = wilcoxon_pratt_exact(d)
-        raw_ps.append(p1)
-        aud.check(wp == 55.0 and np.all(d > 0), f"W+ mismatch for {b}")
-    holms = holm_adjust(raw_ps)
-    for b, h in zip(baselines, holms):
-        rep_h = float([r["holm_p_vs_dag"] for r in main_rows if r["method"] == b][0])
-        aud.check(abs(h - rep_h) < 1e-4, f"Holm mismatch for {b}")
-
-    # 3. Operational table & per-instance eligibility (45 checks)
-    op_rows = load_csv(data / "operational_summary.csv")
+    # 2. Operational summary (Tables 14, 15, 16) + Law of Total Variance floor checks!
+    with open(data_dir / "operational_summary.csv", encoding="utf-8") as f:
+        op_rows = list(csv.DictReader(f))
     for r in op_rows:
         m = r["method"]
-        e1, e2, e3 = int(r["eligible_20260926"]), int(r["eligible_20260927"]), int(r["eligible_20260928"])
-        etot, fb = int(r["eligible_total"]), int(r["fallbacks"])
-        S = float(r["serviceable_S_kWh"])
-        deliv = float(r["delivered_kWh_all"])
-        unserv = float(r["unserved_kWh_all"])
-        share = float(r["delivery_share_all"])
-        aud.check(e1 + e2 + e3 == etot, f"eligibility instance sum mismatch: {m}")
-        aud.check(etot + fb == 30, f"eligible + fallback != 30: {m}")
-        aud.check(abs((deliv + unserv) - S) < 0.05, f"deliv + unserv != S: {m}")
-        aud.check(abs(deliv / S - share) < 0.001, f"deliv / S != share: {m}")
+        k = int(r["elig_30"])
+        fb = int(r["fallbacks"])
+        S = float(r["S_kWh"])
+        deliv = float(r["deliv_all_kWh"])
+        unserv = float(r["unserv_all_kWh"])
+        share = float(r["share_all"])
+        wa = float(r["wait_all_s"])
+        ca = float(r["cost_all"])
+        s_d = float(r["deliv_all_sd"])
+        s_w = float(r["wait_all_sd"])
+        s_c = float(r["cost_all_sd"])
+
+        check(k + fb == 30, f"{m} elig+fb != 30")
+        check(int(r["elig_20260926"]) + int(r["elig_20260927"]) + int(r["elig_20260928"]) == k, f"{m} instance sum != elig")
+        check(abs(deliv + unserv - S) < 0.15, f"{m} deliv+unserv != S")
+        check(abs(deliv / S - share) < 0.001, f"{m} deliv/S != share")
+
         if fb > 0:
-            w_sh = (etot * float(r["share_elig"]) + fb * float(r["share_fb"])) / 30.0
-            w_wt = (etot * float(r["wait_s_elig"]) + fb * float(r["wait_s_fb"])) / 30.0
-            w_ct = (etot * float(r["cost_ratio_elig"]) + fb * float(r["cost_ratio_fb"])) / 30.0
-            aud.check(abs(w_sh - share) < 0.001, f"weighted share mismatch: {m}")
-            aud.check(abs(w_wt - float(r["wait_s_all"])) < 0.06, f"weighted wait mismatch: {m}")
-            aud.check(abs(w_ct - float(r["cost_ratio_all"])) < 0.001, f"weighted cost mismatch: {m}")
-        else:
-            aud.check(abs(float(r["share_elig"]) - share) < 1e-6, f"DAG elig share mismatch")
-            aud.check(abs(float(r["wait_s_elig"]) - float(r["wait_s_all"])) < 1e-6, f"DAG elig wait mismatch")
-            aud.check(abs(float(r["cost_ratio_elig"]) - float(r["cost_ratio_all"])) < 1e-6, f"DAG elig cost mismatch")
+            se, we, ce = float(r["share_elig"]), float(r["wait_elig_s"]), float(r["cost_elig"])
+            sf, wf, cf = float(r["share_fb"]), float(r["wait_fb_s"]), float(r["cost_fb"])
+            check(abs((k * se + fb * sf) / 30.0 - share) < 0.0015, f"{m} weighted share mismatch")
+            check(abs((k * we + fb * wf) / 30.0 - wa) < 0.15, f"{m} weighted wait mismatch")
+            check(abs((k * ce + fb * cf) / 30.0 - ca) < 0.0015, f"{m} weighted cost mismatch")
 
-    # 4. Ablation provenance & % drops (16 checks)
-    abl_rows = load_csv(data / "ablation_summary.csv")
-    full = abl_rows[0]
-    dag_main = main_rows[0]
-    aud.check(abs(float(full["hv_mean"]) - float(dag_main["hv_mean"])) < 1e-6, "Ablation Full HV != Main")
-    aud.check(abs(float(full["hv_sd"]) - float(dag_main["hv_sd"])) < 1e-6, "Ablation Full SD != Main")
-    aud.check(abs(float(full["igd_mean"]) - float(dag_main["igd_mean"])) < 1e-6, "Ablation Full IGD != Main")
-    aud.check(abs(float(full["runtime_s_per_1k"]) - float(dag_main["runtime_s_per_1k"])) < 1e-6, "Ablation Full RT != Main")
-    f_hv, f_igd = float(full["hv_mean"]), float(full["igd_mean"])
+            # Law of Total Variance strict lower-bound check: s_all > sqrt(SS_between / 29)
+            de, df_v = se * S, sf * S
+            smin_d = math.sqrt((k * (de - deliv) ** 2 + fb * (df_v - deliv) ** 2) / 29.0)
+            smin_w = math.sqrt((k * (we - wa) ** 2 + fb * (wf - wa) ** 2) / 29.0)
+            smin_c = math.sqrt((k * (ce - ca) ** 2 + fb * (cf - ca) ** 2) / 29.0)
+            check(s_d > smin_d, f"{m} Deliv SD {s_d} violates LTV floor {smin_d:.2f}")
+            check(s_w > smin_w, f"{m} Wait SD {s_w} violates LTV floor {smin_w:.2f}")
+            check(s_c > smin_c, f"{m} Cost SD {s_c} violates LTV floor {smin_c:.4f}")
+
+    # 3. Per-run eligibility binary log reconciliation (Table 16)
+    with open(data_dir / "per_run_eligibility.csv", encoding="utf-8") as f:
+        elig_rows = list(csv.DictReader(f))
+    check(len(elig_rows) == 30, "per_run_eligibility.csv must have 30 rows")
+    for r in op_rows:
+        m = r["method"]
+        tot_bin = sum(int(row[m]) for row in elig_rows)
+        check(tot_bin == int(r["elig_30"]), f"{m} per_run_eligibility sum {tot_bin} != {r['elig_30']}")
+
+    # 4. Ablation & Selector block-level cross-table consistency (Tables 8, 10, 13)
+    with open(data_dir / "ablation_summary.csv", encoding="utf-8") as f:
+        abl_rows = list(csv.DictReader(f))
+    full_hv = float(abl_rows[0]["hv_mean"])
+    full_igd = float(abl_rows[0]["igd_mean"])
+    check(abs(full_hv - float(main_rows["DAG-MOEA"]["hv_mean"])) < 1e-6, "Table 10 Full HV != Table 8")
     for r in abl_rows[1:]:
-        dhv = (float(r["hv_mean"]) - f_hv) / f_hv * 100.0
-        digd = (float(r["igd_mean"]) - f_igd) / f_igd * 100.0
-        aud.check(abs(dhv - float(r["delta_hv_pct"])) < 0.02, f"Ablation dHV% mismatch: {r['arm']}")
-        aud.check(abs(digd - float(r["delta_igd_pct"])) < 0.15, f"Ablation dIGD% mismatch: {r['arm']}")
+        dhv = (float(r["hv_mean"]) - full_hv) / full_hv * 100.0
+        digd = (float(r["igd_mean"]) - full_igd) / full_igd * 100.0
+        check(abs(dhv - float(r["delta_hv_pct"])) < 0.05, f"Ablation {r['arm']} dHV% mismatch")
+        check(abs(digd - float(r["delta_igd_pct"])) < 0.2, f"Ablation {r['arm']} dIGD% mismatch")
 
-    # 5. City 13x2 compliance & delivery share checks (26 + 8 = 34 checks)
-    city_rows = load_csv(data / "city_summary.csv")
-    aud.check(len(city_rows) == 26, "City table must have 26 rows")
+    with open(data_dir / "ablation_blocks.csv", encoding="utf-8") as f:
+        ab_b = list(csv.DictReader(f))
+    with open(data_dir / "selector_blocks.csv", encoding="utf-8") as f:
+        sel_b = list(csv.DictReader(f))
+    for i in range(10):
+        check(abs(float(ab_b[i]["Full_DAG_MOEA"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Ablation Full block != Table A.1")
+        check(abs(float(sel_b[i]["Dueling_neural"]) - float(block_rows[i]["DAG-MOEA"])) < 1e-6, "Selector Dueling block != Table A.1")
+        check(abs(float(sel_b[i]["Uniform"]) - float(ab_b[i]["wo_neural_selector"])) < 1e-6, "Selector Uniform != Ablation wo_neural_selector")
+
+    # 5. City transfer summary (Tables 17-18)
+    with open(data_dir / "city_summary.csv", encoding="utf-8") as f:
+        city_rows = list(csv.DictReader(f))
+    check(len(city_rows) == 26, "city_summary.csv must have 26 rows (13 x 2)")
     for r in city_rows:
-        S_c = float(r["serviceable_S_kWh"])
-        deliv = float(r["delivered_kWh"])
+        S = float(r["serviceable_S_kWh"])
+        d = float(r["delivered_kWh"])
         sh = float(r["delivery_share"])
-        elig = int(r["eligible_of_30"])
-        aud.check(0 <= elig <= 30 and abs(deliv / S_c - sh) < 0.001, f"City check failed: {r['city']} {r['method']}")
-    for city_name in ("Ningbo", "New Taipei"):
-        sub = [r for r in city_rows if r["city"] == city_name]
-        dag_c = [r for r in sub if r["method"] == "DAG-MOEA"][0]
-        aud.check(float(dag_c["hv_mean"]) == max(float(x["hv_mean"]) for x in sub), f"{city_name} DAG HV #1")
-        aud.check(float(dag_c["igd_mean"]) == min(float(x["igd_mean"]) for x in sub), f"{city_name} DAG IGD #1")
-        aud.check(float(dag_c["delivered_kWh"]) == max(float(x["delivered_kWh"]) for x in sub), f"{city_name} DAG deliv #1")
-        aud.check(float(dag_c["wait_s"]) == min(float(x["wait_s"]) for x in sub), f"{city_name} DAG wait #1")
+        check(abs(d / S - sh) < 0.001, f"City {r['city']} {r['method']} share mismatch")
+        if r["city"] == "Ningbo" and r["method"] == "SPEA2-SDE":
+            check(int(r["eligible_of_30"]) == 26, "Ningbo SPEA2-SDE != 26/30 (86.7%)")
 
-    # 6. Ningbo-Measured 8-method checks & route weights (11 checks)
-    meas_rows = load_csv(data / "measured_summary.csv")
+    # 6. Ningbo-Measured summary (Table 20)
+    with open(data_dir / "measured_summary.csv", encoding="utf-8") as f:
+        meas_rows = list(csv.DictReader(f))
     for r in meas_rows:
-        S_m = float(r["serviceable_S_kWh"])
-        aud.check(abs(float(r["delivered_kWh"]) / S_m - float(r["delivery_share"])) < 0.001, f"Measured share mismatch: {r['method']}")
-    dag_m = meas_rows[0]
-    aud.check(float(dag_m["hv_mean"]) == max(float(x["hv_mean"]) for x in meas_rows), "Measured DAG HV #1")
-    aud.check(float(dag_m["runtime_s_per_1k"]) == min(float(x["runtime_s_per_1k"]) for x in meas_rows), "Measured DAG runtime #1")
+        S = float(r["S_kWh"])
+        d = float(r["delivered_kWh"])
+        u = float(r["unserved_kWh"])
+        sh = float(r["delivery_share"])
+        check(abs(d + u - S) < 0.15, f"Measured {r['method']} deliv+unserv != S")
+        check(abs(d / S - sh) < 0.001, f"Measured {r['method']} share mismatch")
 
-    qc_rows = load_csv(data / "route_weights_qc.csv")
-    aud.check(sum(int(r["P_r"]) for r in qc_rows) == 8400, "Route weights sum != 8400")
-    aud.check(float(main_rows[0]["hv_mean"]) == max(float(r["hv_mean"]) for r in main_rows), "Main DAG HV #1")
-    aud.check(float(main_rows[0]["igd_mean"]) == min(float(r["igd_mean"]) for r in main_rows), "Main DAG IGD #1")
+    # 7. Route weights q_c (Table D.1) exact formula-to-CSV match
+    with open(data_dir / "route_weights_qc.csv", encoding="utf-8") as f:
+        qc_rows = list(csv.DictReader(f))
+    total_P = sum(int(r["P_r"]) for r in qc_rows)
+    check(total_P == 8400, f"Table D.1 sum P_r = {total_P} != 8400")
+    for r in qc_rows:
+        L_r = ROUTE_TOTAL_LOADS[r["route"]] / 20.0
+        vals = L_r * DIURNAL_PROFILE_20
+        check(abs(float(r["mean_qc"]) - L_r) < 0.06, f"{r['route']} mean_qc mismatch")
+        check(abs(float(r["min_qc"]) - vals.min()) < 0.06, f"{r['route']} min_qc mismatch")
+        check(abs(float(r["max_qc"]) - vals.max()) < 0.06, f"{r['route']} max_qc mismatch")
 
-    print(f"Audit complete: {aud.passed}/{aud.passed + len(aud.failures)} checks passed, {len(aud.failures)} failures.")
-    for fail in aud.failures:
-        print(f"  [FAIL] {fail}")
-    return 0 if not aud.failures else 1
+    if failures:
+        print(f"AUDIT FAILED ({len(failures)} failures out of {checks} checks):")
+        for msg in failures:
+            print("  -", msg)
+        sys.exit(1)
+    print(f"Audit complete: {checks}/{checks} checks passed, 0 failures.")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

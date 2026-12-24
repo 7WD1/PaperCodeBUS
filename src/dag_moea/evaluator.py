@@ -1,10 +1,11 @@
-"""Deterministic chronological evaluator (Sections 3.3-3.4 and Algorithm 1).
+"""Deterministic chronological evaluator (Sections 3.4-3.5 and Algorithm 1).
 
-Evaluates any integer encoding x = (tau, a, p) into:
-- f_1: passenger waiting-time change (passenger-seconds/day, Eq. 1)
+Computes exact objective values (f_1, f_2, f_3) and physical feasibility v_e:
+- f_1: passenger waiting-time change (passenger-seconds/day, Eq. 1; supports endogenous
+  headway-elastic demand q_c(tau) = q_c^(0) * (h_c(tau)/h_c(0))^epsilon for scheme W7)
 - f_2: unserved charging energy (kWh/day, Eq. 5)
 - f_3: daily operating cost with two-tier TOU, throughput degradation, and peak demand (Eq. 6)
-- physical feasibility flag v_e in {0, 1} checking Eqs. (5)-(12)
+- physical SoC, collision arbitration, and independent cap constraints (Eqs. 7-12)
 - operational eligibility under Delta w <= 1e-8 and f_3 <= 1.10 * f_3^base (Eq. 49)
 """
 
@@ -15,337 +16,314 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .allocator import (
+    ActiveClaim,
     AllocatorMode,
-    EPS_CAP_KW,
-    PriorityMode,
-    SlotClaim,
-    allocate_slot_energy,
+    PriorityKeyMode,
+    allocate_site_slot,
+    jain_fairness_index,
     priority_key,
 )
-from .instances import ScenarioInstance
+from .instances import ProblemInstance
 
 
 @dataclass
-class EvalResult:
-    """Output of a single deterministic chronological simulation."""
-
-    f1: float
-    f2: float
-    f3: float
+class EvaluationResult:
+    f1_wait_paxs: float
+    f2_unserved_kWh: float
+    f3_cost: float
     feasible: bool
+    delta_wait_s: float
+    realized_P: float
     delivered_anchored_kWh: float
-    unserved_serviceable_kWh: float
-    serviceable_demand_S_kWh: float
-    waiting_change_s: float
+    delivered_serviceable_kWh: float
+    serviceable_total_kWh: float
+    delivery_share: float
     cost_ratio: float
     eligible: bool
+    peak_kW: float
     degradation_cost: float
-    peak_power_kW: float
     site_utilization: float
-    delivered_per_request: np.ndarray
+    jain_index: float
+    n_ge90_satisfied: int
 
     @property
-    def f_vec(self) -> np.ndarray:
-        return np.array([self.f1, self.f2, self.f3], dtype=np.float64)
-
-    @property
-    def delivery_share(self) -> float:
-        if self.serviceable_demand_S_kWh <= 0.0:
-            return 0.0
-        return self.delivered_anchored_kWh / self.serviceable_demand_S_kWh
+    def objectives(self) -> np.ndarray:
+        return np.array([self.f1_wait_paxs, self.f2_unserved_kWh, self.f3_cost], dtype=float)
 
     @property
     def kpi_vector(self) -> np.ndarray:
         """Five lower-is-better dimensions used by final-phase KPI verification (Section 4.4, Eq. 45)."""
         return np.array(
-            [self.f1, self.f2, self.f3, self.degradation_cost, self.peak_power_kW],
-            dtype=np.float64,
+            [self.f1_wait_paxs, self.f2_unserved_kWh, self.f3_cost, self.degradation_cost, self.peak_kW],
+            dtype=float,
         )
-
-
-def project_offsets(tau: np.ndarray, inst: ScenarioInstance) -> np.ndarray:
-    """Deterministic decoder projection preserving domain [-tau_max, tau_max] and positive headways."""
-    proj = np.clip(np.rint(tau).astype(np.int32), -inst.tau_max, inst.tau_max)
-    # Ensure route-level ordering does not invert consecutive departures
-    for r in range(inst.n_R):
-        buses_r = np.where(inst.bus_route == r)[0]
-        for idx in range(1, buses_r.size):
-            b_prev, b_curr = buses_r[idx - 1], buses_r[idx]
-            # Keep relative shift bounded so positive headway is preserved
-            if proj[b_curr] - proj[b_prev] < -inst.tau_max:
-                proj[b_curr] = max(-inst.tau_max, proj[b_prev] - inst.tau_max)
-    return proj
-
-
-def shift_dwell_schedule(inst: ScenarioInstance, tau_proj: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Apply whole-duty offset tau_i to dwell site masks and propulsion distance."""
-    n_I, T = inst.n_I, inst.T
-    dwell = np.full((n_I, T), -1, dtype=np.int32)
-    dist = np.zeros((n_I, T), dtype=np.float64)
-    for i in range(n_I):
-        sh = int(tau_proj[i])
-        if sh == 0:
-            dwell[i] = inst.base_dwell_site[i]
-            dist[i] = inst.base_travel_dist[i]
-        elif sh > 0:
-            dwell[i, sh:] = inst.base_dwell_site[i, :T - sh]
-            dist[i, sh:] = inst.base_travel_dist[i, :T - sh]
-        else:
-            s = -sh
-            dwell[i, :T - s] = inst.base_dwell_site[i, s:]
-            dist[i, :T - s] = inst.base_travel_dist[i, s:]
-    return dwell, dist
 
 
 class ChronologicalEvaluator:
-    """Deterministic chronological evaluator for dual-duty electric buses."""
+    """Shared deterministic evaluator used by DAG-MOEA and every baseline."""
 
     def __init__(
         self,
-        inst: ScenarioInstance,
+        instance: ProblemInstance,
         allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF,
-        priority_mode: PriorityMode = PriorityMode.DEADLINE_FIRST,
+        priority_mode: PriorityKeyMode = PriorityKeyMode.DEADLINE_FIRST,
+        eps_cap: float = 1e-9,
     ) -> None:
-        self.inst = inst
+        self.inst = instance
         self.allocator_mode = allocator_mode
         self.priority_mode = priority_mode
-        self.serviceable_mask = inst.serviceable_anchored_mask()
-        self.S_kWh = float(np.sum(inst.req_zeta[self.serviceable_mask]))
-        self.median_pi_bus = float(np.median(inst.pi_bus))
-        self.eval_calls = 0
+        self.eps_cap = eps_cap
+        self.eval_count = 0
 
-        # Precompute floating lane deterministic trajectory (decision-independent)
-        self._float_grid_t, self._float_delivered = self._simulate_floating_lane()
+        self.serviceable_ids = set(instance.serviceable_anchored_ids())
+        self.serviceable_total_kWh = sum(
+            r.demand_kWh for r in instance.requests if r.req_id in self.serviceable_ids
+        )
+        self._float_grid_kW, self._float_unserved_kWh = self._simulate_floating_lane()
+        self.base_cost = self._compute_zero_v2v_baseline_cost()
 
-        # Precompute zero-V2V, zero-offset baseline cost f_3^base
-        self.f3_base = self._compute_baseline_cost()
-
-    def _simulate_floating_lane(self) -> Tuple[np.ndarray, np.ndarray]:
+    def _simulate_floating_lane(self) -> Tuple[np.ndarray, float]:
         """Simulate floating requests over the independent global grid lane (Eq. 12)."""
         inst = self.inst
-        T = inst.T
-        dt = inst.delta_t_hr
-        g_float = np.zeros(T, dtype=np.float64)
-        delivered = np.zeros(inst.K, dtype=np.float64)
-        float_ids = np.where(~inst.is_anchored)[0]
-        if float_ids.size == 0:
-            return g_float, delivered
+        T = inst.n_slots
+        factor = inst.delta_t_h
+        rem = {r.req_id: r.demand_kWh for r in inst.requests if not r.is_anchored}
+        float_grid_kW = np.zeros(T, dtype=float)
+        if not rem:
+            return float_grid_kW, 0.0
 
-        rem = inst.req_zeta[float_ids].copy()
+        float_reqs = sorted(
+            [r for r in inst.requests if not r.is_anchored],
+            key=lambda r: (r.t_end, -r.demand_kWh, r.req_id),
+        )
         for t in range(T):
-            active_idx = [
-                j for j, k in enumerate(float_ids)
-                if rem[j] > EPS_CAP_KW and inst.req_t_minus[k] <= t <= inst.req_t_plus[k]
-            ]
-            if not active_idx:
+            active = [r for r in float_reqs if r.t_start <= t <= r.t_end and rem[r.req_id] > 1e-12]
+            if not active:
                 continue
-            tot_p = len(active_idx) * inst.P_float_kW
-            lam = min(1.0, inst.P_float_cap_kW / tot_p) if tot_p > 0.0 else 1.0
-            for j in active_idx:
-                k = int(float_ids[j])
-                take = min(rem[j], inst.P_float_kW * lam * dt)
-                rem[j] -= take
-                delivered[k] += take
-                g_float[t] += take
-        return g_float, delivered
+            raw_tot = len(active) * inst.P_float_kW
+            scale = min(1.0, inst.P_float_cap_kW / raw_tot) if raw_tot > 0 else 1.0
+            used_kW = 0.0
+            for r in active:
+                give = min(rem[r.req_id], inst.P_float_kW * scale * factor)
+                rem[r.req_id] = max(0.0, rem[r.req_id] - give)
+                used_kW += give / factor
+            float_grid_kW[t] = used_kW
 
-    def _compute_baseline_cost(self) -> float:
-        """Compute f_3^base for the zero-V2V, zero-offset baseline."""
-        inst = self.inst
-        tau0 = np.zeros(inst.n_I, dtype=np.int32)
-        a0 = np.full(inst.K, -1, dtype=np.int32)
-        p0 = np.zeros(inst.K, dtype=np.int32)
-        res = self._evaluate_core(tau0, a0, p0, f3_base_override=1.0)
-        return max(res.f3, 1.0)
+        return float_grid_kW, float(sum(rem.values()))
 
-    def decode_vector(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _compute_zero_v2v_baseline_cost(self) -> float:
+        K = self.inst.n_requests
+        x0 = np.concatenate([
+            np.zeros(self.inst.n_buses, dtype=int),
+            np.full(K, -1, dtype=int),
+            np.zeros(K, dtype=int),
+        ])
+        res = self._evaluate_raw(x0, base_cost_override=1.0)
+        return max(res.f3_cost, 1e-6)
+
+    def decode(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Split and clip integer encoding x = (tau, a, p) (Table 1)."""
-        inst = self.inst
-        tau = project_offsets(x[:inst.n_I], inst)
-        a = np.clip(np.rint(x[inst.n_I:inst.n_I + inst.K]).astype(np.int32), -1, inst.n_I - 1)
-        p = np.clip(np.rint(x[inst.n_I + inst.K:]).astype(np.int32), 0, inst.L)
-        # Floating requests are reset to inert genes
-        a[~inst.is_anchored] = -1
-        p[~inst.is_anchored] = 0
+        n_b = self.inst.n_buses
+        K = self.inst.n_requests
+        tau = self.inst.project_offsets(x[:n_b])
+        a = np.clip(np.rint(x[n_b:n_b + K]).astype(int), -1, n_b - 1)
+        p = np.clip(np.rint(x[n_b + K:n_b + 2 * K]).astype(int), 0, self.inst.L_max)
+        for req in self.inst.requests:
+            if not req.is_anchored:
+                a[req.req_id] = -1
+                p[req.req_id] = 0
+            elif a[req.req_id] == -1:
+                p[req.req_id] = 0
         return tau, a, p
 
-    def evaluate(self, x: np.ndarray) -> EvalResult:
-        """Evaluate decision vector x and increment exact evaluation counter."""
-        self.eval_calls += 1
-        tau, a, p = self.decode_vector(x)
-        return self._evaluate_core(tau, a, p, f3_base_override=self.f3_base)
+    def _compute_f1(self, tau: np.ndarray) -> Tuple[float, float]:
+        """Compute f_1 (Eq. 1) and realized total passenger weight P.
 
-    def _evaluate_core(
-        self,
-        tau: np.ndarray,
-        a: np.ndarray,
-        p: np.ndarray,
-        f3_base_override: float,
-    ) -> EvalResult:
+        Under elastic_epsilon < 0 (scheme W7), applies endogenous headway-elastic demand:
+        q_c(tau) = q_c^(0) * (h_c(tau) / h_c(0))^epsilon.
+        """
         inst = self.inst
-        n_I, T = inst.n_I, inst.T
-        dt = inst.delta_t_hr
-        dwell, dist = shift_dwell_schedule(inst, tau)
+        if abs(inst.elastic_epsilon) < 1e-12 or inst.interval_bus_pairs is None:
+            return float(np.dot(inst.w_wait, tau)), float(inst.P_total)
+
+        slot_sec = inst.delta_t_min * 60.0
+        early = inst.interval_bus_pairs[:, 0]
+        late = inst.interval_bus_pairs[:, 1]
+        dh = (tau[late] - tau[early]) * slot_sec
+        h_new = np.maximum(60.0, inst.h0_sec + dh)
+        q_real = inst.q_c * np.power(h_new / inst.h0_sec, inst.elastic_epsilon)
+        f1 = float(np.sum(q_real * 0.5 * dh))
+        return f1, float(np.sum(q_real))
+
+    def _evaluate_raw(self, x: np.ndarray, base_cost_override: Optional[float] = None) -> EvaluationResult:
+        inst = self.inst
+        tau, a, p = self.decode(x)
+        dwell_site = inst.shifted_dwell_site(tau)
+        travel_km = inst.shifted_travel_km(tau)
 
         # f_1: passenger waiting-time change (Eq. 1)
-        f1 = float(np.dot(inst.w_wait, tau))
-        waiting_change_s = f1 / max(inst.P_total, 1e-12)
+        f1, realized_P = self._compute_f1(tau)
+        delta_w = f1 / max(realized_P, 1e-9)
 
-        # Initialize battery SoC and remaining request demands
-        soc = np.full(n_I, inst.s0 * inst.B_kWh, dtype=np.float64)
-        soc_min_kWh = inst.s_min * inst.B_kWh
-        soc_max_kWh = inst.s_max * inst.B_kWh
+        # Chronological battery and V2V simulation (Eqs. 5-12)
+        T = inst.n_slots
+        n_b = inst.n_buses
+        dt_h = inst.delta_t_h
+        soc = np.full(n_b, inst.s0 * inst.B_kWh, dtype=float)
+        soc_min = inst.s_min * inst.B_kWh
+        soc_max = inst.s_max * inst.B_kWh
 
-        xi = inst.req_zeta.copy()
-        delivered = self._float_delivered.copy()
-        g_bus_t = np.zeros(T, dtype=np.float64)
+        anchored = [r for r in inst.requests if r.is_anchored]
+        rem_kWh: Dict[int, float] = {r.req_id: r.demand_kWh for r in anchored}
+        delivered_kWh: Dict[int, float] = {r.req_id: 0.0 for r in anchored}
+
+        bus_requests: List[List[int]] = [[] for _ in range(n_b)]
+        for r in anchored:
+            bi = int(a[r.req_id])
+            if bi >= 0 and int(p[r.req_id]) > 0:
+                bus_requests[bi].append(r.req_id)
+
+        bus_grid_kW = np.zeros(T, dtype=float)
         feasible = True
+        mean_price = float(np.mean(inst.pi_bus))
+        site_util_samples: List[float] = []
 
-        # Pre-index anchored requests assigned to each bus i, sorted by priority rho_k
-        bus_requests: List[List[int]] = [[] for _ in range(n_I)]
-        for k in range(inst.K):
-            if inst.is_anchored[k] and a[k] >= 0 and p[k] > 0:
-                bus_requests[int(a[k])].append(k)
-        for i in range(n_I):
-            bus_requests[i].sort(
-                key=lambda k: priority_key(
-                    k, int(inst.req_t_plus[k]), float(inst.req_zeta[k]), self.priority_mode
-                )
-            )
-
-        active_site_slots = 0
-        util_sum = 0.0
-
-        # Chronological simulation over slots t = 0..T-1
         for t in range(T):
             # 1) Propulsion consumption
-            prop_drain = inst.gamma_kWh_per_km * dist[:, t]
+            soc -= inst.gamma_kWh_per_km * travel_km[:, t]
+            if np.any(soc < soc_min - 1e-6):
+                feasible = False
+                soc = np.maximum(soc, soc_min)
 
             # 2) Terminal bus recharge (independent cap P_grid_bus^cap, Eq. 11)
-            recharge_req = np.zeros(n_I, dtype=np.float64)
             site_rechargers: Dict[int, List[int]] = {}
-            price_trigger = inst.pi_bus[t] <= inst.chi_pi * self.median_pi_bus
-            for i in range(n_I):
-                u = int(dwell[i, t])
-                if u >= 0 and inst.P_bus_kW > 0.0:
-                    pre_soc = soc[i] - prop_drain[i]
-                    if price_trigger or pre_soc < inst.chi_s * inst.B_kWh:
-                        head = max(0.0, soc_max_kWh - pre_soc)
-                        req_e = min(inst.P_bus_kW * dt, head)
-                        if req_e > EPS_CAP_KW:
-                            recharge_req[i] = req_e
-                            site_rechargers.setdefault(u, []).append(i)
+            for i in range(n_b):
+                u = int(dwell_site[i, t])
+                if u >= 0 and (
+                    soc[i] < inst.chi_s * inst.B_kWh
+                    and (inst.pi_bus[t] <= inst.chi_pi * mean_price or soc[i] < 0.35 * inst.B_kWh)
+                ):
+                    site_rechargers.setdefault(u, []).append(i)
 
-            admitted_recharge = np.zeros(n_I, dtype=np.float64)
-            for u, buses_u in site_rechargers.items():
-                tot_kw = sum(recharge_req[i] / dt for i in buses_u)
-                scale_r = min(1.0, inst.P_grid_bus_cap_kW / tot_kw) if tot_kw > 0.0 else 1.0
-                for i in buses_u:
-                    admitted_recharge[i] = recharge_req[i] * scale_r
-                    g_bus_t[t] += admitted_recharge[i]
+            slot_bus_grid_kW = 0.0
+            for u, buses in site_rechargers.items():
+                raw = len(buses) * inst.P_bus_kW
+                scale = min(1.0, inst.P_grid_bus_cap_kW / raw) if raw > 0 else 1.0
+                for i in buses:
+                    need = max(0.0, soc_max - soc[i])
+                    give = min(need, inst.P_bus_kW * scale * dt_h)
+                    soc[i] += give
+                    slot_bus_grid_kW += give / dt_h
+            bus_grid_kW[t] = slot_bus_grid_kW
 
             # 3) Collision arbitration (Eq. 9): at most one active V2V delivery per bus-slot
-            site_claims: Dict[int, List[SlotClaim]] = {}
-            claim_bus: Dict[int, int] = {}
-            for i in range(n_I):
-                u = int(dwell[i, t])
-                if u < 0:
+            site_claims: Dict[int, List[ActiveClaim]] = {}
+            for i in range(n_b):
+                u = int(dwell_site[i, t])
+                if u < 0 or not bus_requests[i]:
                     continue
-                avail_energy = max(0.0, (soc[i] - prop_drain[i] + admitted_recharge[i]) - soc_min_kWh)
-                if avail_energy <= EPS_CAP_KW:
+                avail_energy = max(0.0, soc[i] - soc_min)
+                if avail_energy <= 1e-9:
                     continue
-                for k in bus_requests[i]:
-                    if xi[k] <= EPS_CAP_KW:
-                        continue
-                    if int(inst.req_site[k]) != u:
-                        continue
-                    if not (inst.req_t_minus[k] <= t <= inst.req_t_plus[k]):
-                        continue
-                    # Cap offered power by bus's available giver-side energy in this slot
-                    offer_kW = min(
-                        inst.delta_P_kW * float(p[k]),
-                        avail_energy / dt,
-                    )
-                    if offer_kW <= EPS_CAP_KW:
-                        continue
-                    site_claims.setdefault(u, []).append(
-                        SlotClaim(
-                            k=k,
-                            t_plus=int(inst.req_t_plus[k]),
-                            zeta=float(inst.req_zeta[k]),
-                            xi=float(xi[k]),
-                            power_kW=offer_kW,
-                        )
-                    )
-                    claim_bus[k] = i
-                    break  # Eq. (9): one active delivery per bus per slot
+                cand_claims: List[ActiveClaim] = []
+                for rid in bus_requests[i]:
+                    req = inst.requests[rid]
+                    if req.stop_id == u and req.t_start <= t <= req.t_end and rem_kWh[rid] > 1e-9:
+                        p_kw = min(inst.power_from_level(int(p[rid])), avail_energy / dt_h)
+                        if p_kw > 1e-9:
+                            cand_claims.append(
+                                ActiveClaim(
+                                    req_id=rid,
+                                    bus_id=i,
+                                    power_kW=p_kw,
+                                    remaining_kWh=rem_kWh[rid],
+                                    total_demand_kWh=req.demand_kWh,
+                                    deadline_slot=req.t_end,
+                                )
+                            )
+                if cand_claims:
+                    cand_claims.sort(key=lambda c: priority_key(c, self.priority_mode))
+                    chosen = cand_claims[0]  # Eq. (9): one active delivery per bus per slot
+                    site_claims.setdefault(u, []).append(chosen)
 
             # 4) Site power sharing & residual redistribution (Algorithm 1, Eq. 10)
-            v2v_drain = np.zeros(n_I, dtype=np.float64)
-            for u, claims_u in site_claims.items():
-                d_u, xi_u = allocate_slot_energy(
-                    claims=claims_u,
-                    p_cap_kW=inst.P_cap_kW,
+            for u, claims in site_claims.items():
+                deliv_map, rem_map = allocate_site_slot(
+                    claims=claims,
+                    site_cap_kW=inst.P_site_cap_kW,
                     eta_v=inst.eta_v,
-                    delta_t_hr=dt,
-                    mode=self.allocator_mode,
+                    delta_t_h=dt_h,
+                    eps_cap=self.eps_cap,
+                    allocator_mode=self.allocator_mode,
                     priority_mode=self.priority_mode,
                 )
-                slot_used_kW = 0.0
-                for k, dk in d_u.items():
+                slot_v2v_kW = 0.0
+                for c in claims:
+                    dk = deliv_map[c.req_id]
                     if dk > 0.0:
-                        delivered[k] += dk
-                        xi[k] = xi_u[k]
                         giver_drain = dk / inst.eta_v
-                        v2v_drain[claim_bus[k]] += giver_drain
-                        slot_used_kW += dk / (inst.eta_v * dt)
-                if inst.P_cap_kW > 0.0:
-                    active_site_slots += 1
-                    util_sum += min(1.0, slot_used_kW / inst.P_cap_kW)
-
-            # 5) Battery SoC update and physical bound check (Eqs. 5-6)
-            soc = soc - prop_drain + admitted_recharge - v2v_drain
-            if np.any(soc < soc_min_kWh - 1e-6) or np.any(soc > soc_max_kWh + 1e-6):
-                feasible = False
+                        if soc[c.bus_id] - giver_drain < soc_min - 1e-6:
+                            giver_drain = max(0.0, soc[c.bus_id] - soc_min)
+                            dk = giver_drain * inst.eta_v
+                        soc[c.bus_id] -= giver_drain
+                        delivered_kWh[c.req_id] += dk
+                        rem_kWh[c.req_id] = max(0.0, rem_kWh[c.req_id] - dk)
+                        slot_v2v_kW += giver_drain / dt_h
+                if len(claims) >= 1 and inst.P_site_cap_kW > 0:
+                    site_util_samples.append(min(1.0, slot_v2v_kW / inst.P_site_cap_kW))
 
         # f_2: total unserved energy (Eq. 5)
-        unserved_all = np.maximum(0.0, inst.req_zeta - delivered)
-        f2 = float(np.sum(unserved_all))
-        delivered_anchored = float(np.sum(delivered[self.serviceable_mask]))
-        unserved_serviceable = max(0.0, self.S_kWh - delivered_anchored)
+        unserved_anchored = float(sum(rem_kWh.values()))
+        f2 = unserved_anchored + self._float_unserved_kWh
+        deliv_anchored = float(sum(delivered_kWh.values()))
+        deliv_serv = float(sum(delivered_kWh[rid] for rid in self.serviceable_ids))
+        share = deliv_serv / max(self.serviceable_total_kWh, 1e-9)
 
         # f_3: grid purchases + V2V throughput degradation + hourly peak demand (Eq. 6)
-        grid_cost = float(np.dot(inst.pi_bus, g_bus_t) + np.dot(inst.pi_float, self._float_grid_t))
-        v2v_throughput = float(np.sum(delivered[inst.is_anchored])) / inst.eta_v
-        deg_cost = inst.c_deg * v2v_throughput
+        grid_cost = float(np.sum(inst.pi_bus * bus_grid_kW * dt_h + inst.pi_float * self._float_grid_kW * dt_h))
+        deg_cost = inst.c_deg * (deliv_anchored / inst.eta_v)
+        total_grid_kW = bus_grid_kW + self._float_grid_kW
+        slots_per_hr = max(1, int(round(60.0 / inst.delta_t_min)))
+        hourly_means = [
+            float(np.mean(total_grid_kW[h:h + slots_per_hr]))
+            for h in range(0, T, slots_per_hr)
+        ]
+        peak_kW = max(hourly_means) if hourly_means else 0.0
+        f3 = grid_cost + deg_cost + inst.c_pk * peak_kW
 
-        slots_per_hr = max(1, int(round(60 / inst.delta_t_min)))
-        total_grid_t = g_bus_t + self._float_grid_t
-        n_hours = T // slots_per_hr
-        if n_hours > 0:
-            hourly_power = total_grid_t[:n_hours * slots_per_hr].reshape(n_hours, slots_per_hr).sum(axis=1)
-            peak_power = float(np.max(hourly_power))
-        else:
-            peak_power = float(np.sum(total_grid_t))
-        f3 = grid_cost + deg_cost + inst.c_pk * peak_power
+        denom_cost = base_cost_override if base_cost_override is not None else self.base_cost
+        cost_ratio = f3 / max(denom_cost, 1e-9)
+        eligible = bool(feasible and (delta_w <= 1e-8) and (cost_ratio <= 1.10))
 
-        cost_ratio = f3 / f3_base_override
-        eligible = bool(feasible and waiting_change_s <= 1e-8 and cost_ratio <= 1.10)
-        site_util = util_sum / active_site_slots if active_site_slots > 0 else 0.0
+        serv_sats = [
+            delivered_kWh[rid] / max(inst.requests[rid].demand_kWh, 1e-9)
+            for rid in self.serviceable_ids
+        ]
+        jain = jain_fairness_index(serv_sats)
+        n_ge90 = sum(1 for s in serv_sats if s >= 0.90)
+        site_util = float(np.mean(site_util_samples)) if site_util_samples else 0.0
 
-        return EvalResult(
-            f1=f1,
-            f2=f2,
-            f3=f3,
+        return EvaluationResult(
+            f1_wait_paxs=f1,
+            f2_unserved_kWh=f2,
+            f3_cost=f3,
             feasible=feasible,
-            delivered_anchored_kWh=delivered_anchored,
-            unserved_serviceable_kWh=unserved_serviceable,
-            serviceable_demand_S_kWh=self.S_kWh,
-            waiting_change_s=waiting_change_s,
+            delta_wait_s=delta_w,
+            realized_P=realized_P,
+            delivered_anchored_kWh=deliv_anchored,
+            delivered_serviceable_kWh=deliv_serv,
+            serviceable_total_kWh=self.serviceable_total_kWh,
+            delivery_share=share,
             cost_ratio=cost_ratio,
             eligible=eligible,
+            peak_kW=peak_kW,
             degradation_cost=deg_cost,
-            peak_power_kW=peak_power,
             site_utilization=site_util,
-            delivered_per_request=delivered,
+            jain_index=jain,
+            n_ge90_satisfied=n_ge90,
         )
+
+    def evaluate(self, x: np.ndarray) -> EvaluationResult:
+        """Public evaluation entry point: every call consumes 1 unit of evaluation budget."""
+        self.eval_count += 1
+        return self._evaluate_raw(x)

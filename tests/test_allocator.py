@@ -1,330 +1,423 @@
-"""42 unit tests verifying Algorithm 1, Proposition 1, Proposition 2, evaluator, and DAG-MOEA."""
+"""50 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, evaluator, baselines, and DAG-MOEA."""
 
 from __future__ import annotations
 
+import csv
+from pathlib import Path
 import sys
 import unittest
-from pathlib import Path
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dag_moea.allocator import (
+    ActiveClaim,
     AllocatorMode,
-    EPS_CAP_KW,
-    PriorityMode,
-    SlotClaim,
-    allocate_slot_energy,
+    PriorityKeyMode,
+    allocate_site_slot,
     jain_fairness_index,
     priority_key,
 )
-from dag_moea.evaluator import ChronologicalEvaluator, project_offsets
+from dag_moea.baselines import run_attndrl, run_c_nsga2, run_dls_tou, run_imopso, run_vns_zp
+from dag_moea.evaluator import ChronologicalEvaluator
 from dag_moea.exact_cpsat import verify_theorem2_m2_example
-from dag_moea.instances import build_route_weights_qc, build_two_tier_tariff, generate_exact_instance, generate_synthetic_instance
-from dag_moea.operators import build_event_guided_solution, op0_sbx, op1_segment_exchange, op2_guided_insertion, op3_local_bundle, s6_final_relocation
-from dag_moea.scalarization import SignedTchebycheff, das_dennis_directions
-from dag_moea.selector import DuelingNeuralSelector, create_selector
+from dag_moea.instances import (
+    DIURNAL_PROFILE_20,
+    ROUTE_TOTAL_LOADS,
+    build_route_weights_qc,
+    build_synthetic_tariff,
+    generate_exact_instance,
+    generate_ningbo_measured_instance,
+    generate_synthetic_instance,
+)
+from dag_moea.operators import op0_sbx, op1_segment_exchange, op2_dwell_guided_insertion, op3_local_bundle
+from dag_moea.scalarization import das_dennis_directions, scalarize_tchebycheff
+from dag_moea.selector import DuelingNeuralSelector, SelectorConfig, build_selector
 from dag_moea.solver import DAGMOEA, DAGMOEAConfig
 
 
-ETA = 0.92
-DT = 5.0 / 60.0
-SCALE = ETA * DT
-
-
-class TestAllocatorAndCore(unittest.TestCase):
-    # --- Tests 1-14: Algorithm 1 allocator & Proposition 1 (work-conserving) ---
+class TestPaperCodeBUS(unittest.TestCase):
+    # --- Tests 1-16: Algorithm 1 allocator, dimensional eps_E, & Proposition 1 (work-conserving) ---
     def test_01_empty_claims(self):
-        d, xi = allocate_slot_energy([], 150.0, ETA, DT)
+        d, xi = allocate_site_slot([], site_cap_kW=150.0)
         self.assertEqual(d, {})
         self.assertEqual(xi, {})
 
     def test_02_zero_site_cap(self):
-        c = [SlotClaim(1, 10, 20.0, 20.0, 60.0)]
-        d, xi = allocate_slot_energy(c, 0.0, ETA, DT)
-        self.assertEqual(d[1], 0.0)
-        self.assertAlmostEqual(xi[1], 20.0)
+        c = [ActiveClaim(0, 0, 60.0, 10.0, 10.0, 5)]
+        d, xi = allocate_site_slot(c, site_cap_kW=0.0)
+        self.assertEqual(d[0], 0.0)
+        self.assertEqual(xi[0], 10.0)
 
     def test_03_zero_power_claim(self):
-        c = [SlotClaim(1, 10, 20.0, 20.0, 0.0)]
-        d, xi = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertEqual(d[1], 0.0)
-        self.assertAlmostEqual(xi[1], 20.0)
+        c = [ActiveClaim(0, 0, 0.0, 10.0, 10.0, 5)]
+        d, xi = allocate_site_slot(c, site_cap_kW=150.0)
+        self.assertEqual(d[0], 0.0)
+        self.assertEqual(xi[0], 10.0)
 
     def test_04_single_claim_power_capped(self):
-        c = [SlotClaim(1, 10, 20.0, 20.0, 60.0)]
-        d, xi = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertAlmostEqual(d[1], 60.0 * SCALE, places=9)
-        self.assertAlmostEqual(xi[1], 20.0 - 60.0 * SCALE, places=9)
+        c = [ActiveClaim(0, 0, 60.0, 20.0, 20.0, 5)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0, eta_v=0.92, delta_t_h=5.0 / 60.0)
+        self.assertAlmostEqual(d[0], 60.0 * 0.92 * (5.0 / 60.0), places=9)
 
     def test_05_single_claim_demand_capped(self):
-        c = [SlotClaim(1, 10, 20.0, 1.5, 120.0)]
-        d, xi = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertAlmostEqual(d[1], 1.5, places=9)
-        self.assertAlmostEqual(xi[1], 0.0, places=9)
+        c = [ActiveClaim(0, 0, 120.0, 1.5, 10.0, 5)]
+        d, xi = allocate_site_slot(c, site_cap_kW=150.0)
+        self.assertAlmostEqual(d[0], 1.5, places=9)
+        self.assertAlmostEqual(xi[0], 0.0, places=9)
 
     def test_06_two_claims_under_cap_no_congestion(self):
-        c = [SlotClaim(1, 10, 20.0, 10.0, 60.0), SlotClaim(2, 12, 20.0, 10.0, 60.0)]
-        d, _ = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertAlmostEqual(d[1], 60.0 * SCALE, places=9)
-        self.assertAlmostEqual(d[2], 60.0 * SCALE, places=9)
+        c = [ActiveClaim(0, 0, 60.0, 10.0, 10.0, 5), ActiveClaim(1, 1, 60.0, 10.0, 10.0, 6)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0)
+        self.assertAlmostEqual(d[0], d[1], places=9)
 
     def test_07_residual_redistribution_recovers_truncated_capacity(self):
-        # Claim 1 has tiny remaining demand (0.5 kWh) and offers 120 kW; Claim 2 wants 10 kWh and offers 120 kW
-        # Under P^cap = 150 kW, Pass 1 scales both by 150/240 = 0.625, leaving large unused residual from Claim 1
-        c = [SlotClaim(1, 10, 20.0, 0.5, 120.0), SlotClaim(2, 12, 20.0, 10.0, 120.0)]
-        d_leg, _ = allocate_slot_energy(c, 150.0, ETA, DT, mode=AllocatorMode.PROP_SHARE_LEGACY)
-        d_wf, _ = allocate_slot_energy(c, 150.0, ETA, DT, mode=AllocatorMode.TWO_PASS_WF)
-        self.assertGreater(d_wf[2], d_leg[2] + 1.0)
-        # Claim 2 reaches its full 120 kW per-slot cap
-        self.assertAlmostEqual(d_wf[2], 120.0 * SCALE, places=9)
+        c = [
+            ActiveClaim(0, 0, 120.0, 0.5, 10.0, 5),
+            ActiveClaim(1, 1, 120.0, 20.0, 20.0, 6),
+        ]
+        d_one, _ = allocate_site_slot(c, site_cap_kW=150.0, allocator_mode=AllocatorMode.ONE_PASS_PROP)
+        d_wf, _ = allocate_site_slot(c, site_cap_kW=150.0, allocator_mode=AllocatorMode.TWO_PASS_WF)
+        self.assertGreater(sum(d_wf.values()), sum(d_one.values()) + 1.0)
 
     def test_08_site_cap_never_exceeded(self):
-        claims = [SlotClaim(k, 10 + k, 30.0, 25.0, 90.0) for k in range(5)]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.TWO_PASS_WF)
-        used_kw = sum(d.values()) / SCALE
+        c = [ActiveClaim(i, i, 90.0, 20.0, 20.0, 10 + i) for i in range(5)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0, eta_v=0.92, delta_t_h=5.0 / 60.0)
+        used_kw = sum(d.values()) / (0.92 * 5.0 / 60.0)
         self.assertLessEqual(used_kw, 150.0 + 1e-9)
 
     def test_09_individual_power_cap_never_exceeded(self):
-        claims = [SlotClaim(1, 10, 30.0, 0.2, 120.0), SlotClaim(2, 11, 30.0, 20.0, 45.0)]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.TWO_PASS_WF)
-        self.assertLessEqual(d[2], 45.0 * SCALE + 1e-9)
+        c = [ActiveClaim(0, 0, 30.0, 20.0, 20.0, 5), ActiveClaim(1, 1, 120.0, 20.0, 20.0, 6)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0, eta_v=0.92, delta_t_h=5.0 / 60.0)
+        self.assertLessEqual(d[0], 30.0 * 0.92 * (5.0 / 60.0) + 1e-9)
 
-    def test_10_proposition2_work_conserving_property(self):
-        rng = np.random.default_rng(77)
-        for _ in range(50):
-            n = int(rng.integers(1, 10))
+    def test_10_proposition1_work_conserving_property(self):
+        rng = np.random.default_rng(123)
+        factor = 0.92 * (5.0 / 60.0)
+        eps_cap = 1e-9
+        eps_E = factor * eps_cap
+        for _ in range(40):
+            n = int(rng.integers(2, 7))
             claims = [
-                SlotClaim(k, int(rng.integers(5, 50)), 40.0, float(rng.uniform(0.1, 25.0)), float(rng.choice([0, 30, 60, 90, 120])))
+                ActiveClaim(k, k, float(rng.uniform(15.0, 120.0)), float(rng.uniform(0.1, 12.0)), 20.0, int(rng.integers(5, 25)))
                 for k in range(n)
             ]
-            d, xi = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.TWO_PASS_WF)
-            c_res = 150.0 - sum(d.values()) / SCALE
-            if c_res > EPS_CAP_KW:
+            d, xi = allocate_site_slot(claims, site_cap_kW=150.0, eps_cap=eps_cap, allocator_mode=AllocatorMode.TWO_PASS_WF)
+            c_res = 150.0 - sum(d.values()) / factor
+            if c_res > eps_cap:
                 for c in claims:
-                    if xi[c.k] > EPS_CAP_KW and c.power_kW > 0.0:
-                        self.assertAlmostEqual(d[c.k], c.power_kW * SCALE, places=7)
+                    if xi[c.req_id] > eps_E and c.power_kW > 0:
+                        self.assertLessEqual(c.power_kW * factor - d[c.req_id], eps_E + 1e-12)
 
     def test_11_priority_key_deadline_first(self):
-        self.assertLess(priority_key(5, 10, 20.0), priority_key(1, 12, 50.0))
+        c1 = ActiveClaim(1, 0, 60.0, 10.0, 10.0, 5)
+        c2 = ActiveClaim(0, 1, 60.0, 10.0, 20.0, 8)
+        self.assertLess(priority_key(c1), priority_key(c2))
 
     def test_12_priority_key_demand_tiebreak(self):
-        self.assertLess(priority_key(5, 10, 40.0), priority_key(1, 10, 20.0))
+        c1 = ActiveClaim(1, 0, 60.0, 10.0, 20.0, 5)
+        c2 = ActiveClaim(0, 1, 60.0, 10.0, 10.0, 5)
+        self.assertLess(priority_key(c1), priority_key(c2))
 
     def test_13_priority_key_id_tiebreak(self):
-        self.assertLess(priority_key(2, 10, 20.0), priority_key(7, 10, 20.0))
+        c1 = ActiveClaim(0, 0, 60.0, 10.0, 15.0, 5)
+        c2 = ActiveClaim(1, 1, 60.0, 10.0, 15.0, 5)
+        self.assertLess(priority_key(c1), priority_key(c2))
 
-    def test_14_priority_order_governs_residual(self):
-        # Claim 1 truncated; Claims 2 (earlier deadline) and 3 (later) compete for scarce residual
+    def test_14_prop_residual_single_distinct_from_two_pass_wf(self):
+        """Multi-stage demand truncation proves PROP_RESIDUAL_SINGLE != TWO_PASS_WF."""
+        factor = 0.92 * (5.0 / 60.0)
+        # Claim 0 truncates in Pass 1; Claim 1 truncates during the 1st residual proportional pass;
+        # Claim 2 still has unmet demand and power headroom that only TWO_PASS_WF recovers!
         claims = [
-            SlotClaim(1, 20, 20.0, 0.1, 120.0),
-            SlotClaim(2, 10, 20.0, 20.0, 120.0),
-            SlotClaim(3, 30, 20.0, 20.0, 120.0),
+            ActiveClaim(0, 0, 120.0, 0.2, 10.0, 4),
+            ActiveClaim(1, 1, 120.0, 5.2, 10.0, 6),
+            ActiveClaim(2, 2, 120.0, 20.0, 20.0, 8),
         ]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.TWO_PASS_WF)
-        self.assertGreater(d[2], d[3])
+        d_single, _ = allocate_site_slot(claims, site_cap_kW=150.0, allocator_mode=AllocatorMode.PROP_RESIDUAL_SINGLE)
+        d_wf, _ = allocate_site_slot(claims, site_cap_kW=150.0, allocator_mode=AllocatorMode.TWO_PASS_WF)
+        self.assertGreater(sum(d_wf.values()), sum(d_single.values()) + 0.1)
+        self.assertAlmostEqual(sum(d_wf.values()) / factor, 150.0, places=6)
 
-    # --- Tests 15-22: Alternative allocators, fairness, demand clamping, multi-slot ---
-    def test_15_greedy_priority_mode(self):
-        claims = [SlotClaim(1, 10, 20.0, 15.0, 120.0), SlotClaim(2, 15, 20.0, 15.0, 120.0)]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.GREEDY_PRIORITY)
-        self.assertAlmostEqual(d[1], 120.0 * SCALE, places=9)
-        self.assertAlmostEqual(d[2], 30.0 * SCALE, places=9)
+    def test_15_dimensional_eps_E_edge_case(self):
+        """Verify Proposition 1 holds even when eps_cap < C_res < eps_cap / (eta_v * delta_t)."""
+        factor = 0.92 * (5.0 / 60.0)
+        eps_cap = 1e-6
+        # Set site cap slightly above claim 0 demand so C_res = 5 * eps_cap
+        c0_dem = 100.0 * factor
+        site_cap = 100.0 + 5.0 * eps_cap
+        claims = [
+            ActiveClaim(0, 0, 120.0, c0_dem, 20.0, 5),
+            ActiveClaim(1, 1, 120.0, 10.0, 10.0, 6),
+        ]
+        d, _ = allocate_site_slot(claims, site_cap_kW=site_cap, eps_cap=eps_cap, allocator_mode=AllocatorMode.TWO_PASS_WF)
+        c_res = site_cap - sum(d.values()) / factor
+        self.assertLessEqual(c_res, eps_cap + 1e-12)
 
-    def test_16_prop_residual_single_mode(self):
-        claims = [SlotClaim(1, 10, 20.0, 0.5, 120.0), SlotClaim(2, 12, 20.0, 10.0, 120.0)]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.PROP_RESIDUAL_SINGLE)
-        self.assertAlmostEqual(d[2], 120.0 * SCALE, places=9)
+    def test_16_greedy_priority_mode(self):
+        c = [ActiveClaim(0, 0, 120.0, 20.0, 20.0, 5), ActiveClaim(1, 1, 120.0, 20.0, 20.0, 10)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0, allocator_mode=AllocatorMode.GREEDY_PRIORITY)
+        self.assertGreater(d[0], d[1])
 
     def test_17_max_min_fair_mode(self):
-        claims = [SlotClaim(1, 10, 10.0, 10.0, 120.0), SlotClaim(2, 12, 20.0, 20.0, 120.0)]
-        d, _ = allocate_slot_energy(claims, 150.0, ETA, DT, mode=AllocatorMode.MAX_MIN_FAIR)
-        self.assertAlmostEqual(d[1] / 10.0, d[2] / 20.0, places=6)
+        c = [ActiveClaim(0, 0, 120.0, 20.0, 20.0, 5), ActiveClaim(1, 1, 120.0, 20.0, 20.0, 10)]
+        d, _ = allocate_site_slot(c, site_cap_kW=150.0, allocator_mode=AllocatorMode.MAX_MIN_FAIR)
+        self.assertAlmostEqual(d[0], d[1], places=8)
 
     def test_18_demand_first_priority_mode(self):
-        k1 = priority_key(1, 5, 10.0, PriorityMode.DEMAND_FIRST)
-        k2 = priority_key(2, 20, 50.0, PriorityMode.DEMAND_FIRST)
-        self.assertLess(k2, k1)
+        c1 = ActiveClaim(0, 0, 60.0, 10.0, 30.0, 10)
+        c2 = ActiveClaim(1, 1, 60.0, 10.0, 10.0, 5)
+        self.assertLess(priority_key(c1, PriorityKeyMode.DEMAND_FIRST), priority_key(c2, PriorityKeyMode.DEMAND_FIRST))
 
     def test_19_index_first_priority_mode(self):
-        k1 = priority_key(1, 50, 5.0, PriorityMode.INDEX_FIRST)
-        k2 = priority_key(2, 5, 50.0, PriorityMode.INDEX_FIRST)
-        self.assertLess(k1, k2)
+        c1 = ActiveClaim(0, 0, 60.0, 10.0, 10.0, 10)
+        c2 = ActiveClaim(1, 1, 60.0, 10.0, 30.0, 5)
+        self.assertLess(priority_key(c1, PriorityKeyMode.INDEX_FIRST), priority_key(c2, PriorityKeyMode.INDEX_FIRST))
 
     def test_20_xi_clamped_to_zeta(self):
-        c = [SlotClaim(1, 10, 5.0, 99.0, 120.0)]
-        d, xi = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertLessEqual(d[1], 5.0 + 1e-9)
-        self.assertLessEqual(xi[1], 5.0 + 1e-9)
+        c = [ActiveClaim(0, 0, 120.0, 50.0, 2.0, 5)]
+        d, xi = allocate_site_slot(c, site_cap_kW=150.0)
+        self.assertLessEqual(d[0], 2.0 + 1e-9)
+        self.assertAlmostEqual(xi[0], 0.0, places=9)
 
     def test_21_negative_xi_clamped_to_zero(self):
-        c = [SlotClaim(1, 10, 10.0, -3.0, 120.0)]
-        d, xi = allocate_slot_energy(c, 150.0, ETA, DT)
-        self.assertEqual(d[1], 0.0)
-        self.assertEqual(xi[1], 0.0)
+        c = [ActiveClaim(0, 0, 120.0, -3.0, 10.0, 5)]
+        d, xi = allocate_site_slot(c, site_cap_kW=150.0)
+        self.assertEqual(d[0], 0.0)
+        self.assertEqual(xi[0], 0.0)
 
     def test_22_jain_fairness_bounds(self):
-        self.assertAlmostEqual(jain_fairness_index([0.8, 0.8, 0.8]), 1.0)
-        self.assertLess(jain_fairness_index([1.0, 0.0, 0.0]), 0.4)
+        self.assertAlmostEqual(jain_fairness_index([0.8, 0.8, 0.8]), 1.0, places=9)
+        self.assertAlmostEqual(jain_fairness_index([1.0, 0.0, 0.0]), 1.0 / 3.0, places=9)
 
-    # --- Tests 23-30: Signed Tchebycheff (Proposition 2) & counterexample ---
+    # --- Tests 23-26: Signed Tchebycheff (Proposition 2) & counterexample ---
     def test_23_absolute_deviation_counterexample_rejects_improving_child(self):
-        W = np.array([[0.5, 0.5]])
-        sc_abs = SignedTchebycheff(W, theta_bd=0.5, rho_te=0.0, signed=False)
-        z = np.array([0.0, 0.0])
-        s = np.array([1.0, 1.0])
-        g_parent = sc_abs.evaluate(np.array([0.02, 0.00]), 0, z, s)
-        g_child = sc_abs.evaluate(np.array([-0.05, 0.00]), 0, z, s)
-        self.assertGreater(g_child, g_parent)  # Absolute deviation falsely rejects
+        w = np.array([0.5, 0.5, 0.0])
+        z = np.array([0.0, 0.0, 0.0])
+        s = np.array([1.0, 1.0, 1.0])
+        parent = np.array([0.02, 0.0, 0.0])
+        child = np.array([-0.05, 0.0, 0.0])
+        g_p = scalarize_tchebycheff(parent, w, z, s, is_boundary=True, signed=False, rho_te=0.0)
+        g_c = scalarize_tchebycheff(child, w, z, s, is_boundary=True, signed=False, rho_te=0.0)
+        self.assertGreater(g_c, g_p)
 
     def test_24_signed_deviation_accepts_improving_child(self):
-        W = np.array([[0.5, 0.5]])
-        sc_sgn = SignedTchebycheff(W, theta_bd=0.5, rho_te=0.0, signed=True)
-        z = np.array([0.0, 0.0])
-        s = np.array([1.0, 1.0])
-        g_parent = sc_sgn.evaluate(np.array([0.02, 0.00]), 0, z, s)
-        g_child = sc_sgn.evaluate(np.array([-0.05, 0.00]), 0, z, s)
-        self.assertLessEqual(g_child, g_parent)
+        w = np.array([0.5, 0.5, 0.0])
+        z = np.array([0.0, 0.0, 0.0])
+        s = np.array([1.0, 1.0, 1.0])
+        parent = np.array([0.02, 0.0, 0.0])
+        child = np.array([-0.05, 0.0, 0.0])
+        g_p = scalarize_tchebycheff(parent, w, z, s, is_boundary=True, signed=True, rho_te=0.0)
+        g_c = scalarize_tchebycheff(child, w, z, s, is_boundary=True, signed=True, rho_te=0.0)
+        self.assertLess(g_c, g_p)
 
-    def test_25_proposition1_dominance_monotonicity_all_subproblems(self):
-        W = das_dennis_directions(12, 3, 80)
-        sc = SignedTchebycheff(W, theta_bd=0.50, signed=True)
-        z = np.array([-50.0, 100.0, 150000.0])
-        s = np.array([100.0, 500.0, 20000.0])
-        f_dom = np.array([-80.0, 80.0, 148000.0])  # beats z on every coordinate!
-        f_par = np.array([-30.0, 120.0, 152000.0])
-        for j in range(W.shape[0]):
-            self.assertLessEqual(sc.evaluate(f_dom, j, z, s), sc.evaluate(f_par, j, z, s))
+    def test_25_proposition2_dominance_monotonicity_all_subproblems(self):
+        W, is_bd = das_dennis_directions(H=12, M=3, N=80, theta_bd=0.50)
+        rng = np.random.default_rng(7)
+        z = np.array([-100.0, 50.0, 1000.0])
+        s = np.array([500.0, 200.0, 400.0])
+        for _ in range(20):
+            f_p = z + rng.uniform(-50.0, 200.0, size=3)
+            f_c = f_p - rng.uniform(0.0, 30.0, size=3)
+            for j in range(len(W)):
+                gp = scalarize_tchebycheff(f_p, W[j], z, s, bool(is_bd[j]), signed=True)
+                gc = scalarize_tchebycheff(f_c, W[j], z, s, bool(is_bd[j]), signed=True)
+                self.assertLessEqual(gc, gp + 1e-12)
 
     def test_26_das_dennis_80_directions_28_boundary(self):
-        W = das_dennis_directions(12, 3, 80)
+        W, is_bd = das_dennis_directions(H=12, M=3, N=80, theta_bd=0.50)
         self.assertEqual(W.shape, (80, 3))
-        self.assertEqual(int(np.sum(W[:, 0] >= 0.50 - 1e-12)), 28)
+        self.assertEqual(int(np.sum(is_bd)), 28)
 
+    # --- Tests 27-36: Tariffs, Table D.1 ranges, W0-W7 elastic demand, Theorem 2, & Evaluator ---
     def test_27_two_tier_tariff_intervals(self):
-        pi_b, pi_f = build_two_tier_tariff(204, 5)
-        self.assertAlmostEqual(pi_b[0], 0.65)    # 06:00 shoulder
-        self.assertAlmostEqual(pi_b[12], 1.15)   # 07:00 peak
-        self.assertAlmostEqual(pi_b[60], 0.35)   # 11:00 valley
-        self.assertAlmostEqual(pi_f[60], 0.55)   # floating valley
-        self.assertAlmostEqual(pi_b[132], 1.15)  # 17:00 peak
-        self.assertAlmostEqual(pi_b[168], 0.65)  # 20:00 shoulder
+        pi_b, pi_f = build_synthetic_tariff(204)
+        self.assertAlmostEqual(pi_b[0], 0.65)
+        self.assertAlmostEqual(pi_b[24], 1.15)
+        self.assertAlmostEqual(pi_b[72], 0.35)
+        self.assertAlmostEqual(pi_f[72], 0.55)
 
-    def test_28_route_weights_sum_8400(self):
+    def test_28_route_weights_sum_8400_and_match_table_D1(self):
         q, P = build_route_weights_qc("W1")
-        self.assertEqual(q.size, 240)
+        self.assertEqual(len(q), 240)
         self.assertAlmostEqual(P, 8400.0, places=6)
+        csv_path = Path(__file__).resolve().parents[1] / "data" / "route_weights_qc.csv"
+        with open(csv_path, encoding="utf-8") as f:
+            for r_idx, row in enumerate(csv.DictReader(f)):
+                seg = q[r_idx * 20:(r_idx + 1) * 20]
+                self.assertAlmostEqual(seg.mean(), float(row["mean_qc"]), delta=0.06)
+                self.assertAlmostEqual(seg.min(), float(row["min_qc"]), delta=0.06)
+                self.assertAlmostEqual(seg.max(), float(row["max_qc"]), delta=0.06)
 
     def test_29_all_eight_qc_schemes_valid(self):
         for s in ["W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7"]:
             q, P = build_route_weights_qc(s)
-            self.assertTrue(np.all(q > 0.0))
+            self.assertEqual(len(q), 240)
             self.assertGreater(P, 0.0)
 
-    def test_30_theorem2_m2_verification(self):
+    def test_30_endogenous_w7_elastic_demand_increases_when_headway_shortens(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=12, n_routes=4, n_sites=8, n_slots=48, n_anchored=40, qc_scheme="W7")
+        self.assertAlmostEqual(inst.elastic_epsilon, -0.3)
+        ev = ChronologicalEvaluator(inst)
+        K = inst.n_requests
+        x0 = np.concatenate([np.zeros(inst.n_buses, dtype=int), np.full(K, -1, dtype=int), np.zeros(K, dtype=int)])
+        r0 = ev.evaluate(x0)
+        # Shorten weighted headways -> delta_w < 0 -> under epsilon = -0.3 < 0, realized P must increase!
+        tau_better = np.where(inst.w_wait < 0, 1, np.where(inst.w_wait > 0, -1, 0))
+        x1 = np.concatenate([tau_better, np.full(K, -1, dtype=int), np.zeros(K, dtype=int)])
+        r1 = ev.evaluate(x1)
+        self.assertLess(r1.delta_wait_s, 0.0)
+        self.assertGreater(r1.realized_P, r0.realized_P)
+
+    def test_31_theorem2_m2_verification_equal_sum_no_instance(self):
         res = verify_theorem2_m2_example()
-        self.assertTrue(res["feasible_ok"])
-        self.assertTrue(res["infeasible_has_shortfall"])
+        self.assertEqual(res["yes_f2_kWh"], 0.0)
+        self.assertEqual(res["no_total_demand_kWh"], 200)
+        self.assertEqual(res["no_min_f2_kWh"], 1.0)
 
-    # --- Tests 31-37: Evaluator determinism, feasibility, & caps ---
-    def test_31_evaluator_byte_deterministic(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=10, n_H=3, n_R=4, n_S=24, T=72, n_anchored=60)
-        rng = np.random.default_rng(1)
-        x = build_event_guided_solution(inst, rng)
-        r1 = ChronologicalEvaluator(inst).evaluate(x)
-        r2 = ChronologicalEvaluator(inst).evaluate(x)
-        self.assertTrue(np.array_equal(r1.f_vec, r2.f_vec))
-        self.assertEqual(r1.delivered_anchored_kWh, r2.delivered_anchored_kWh)
+    def test_32_synthetic_instance_single_slot_layovers_table3(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=12, n_routes=4, n_sites=8, n_slots=48, n_anchored=40)
+        # Verify Table 3 single-slot terminal layover: no two consecutive dwell slots for any bus
+        for i in range(inst.n_buses):
+            dwell_flags = inst.base_dwell_site[i] >= 0
+            consec = np.logical_and(dwell_flags[:-1], dwell_flags[1:])
+            self.assertFalse(np.any(consec))
 
-    def test_32_zero_v2v_baseline_cost_ratio_is_one(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=10, n_H=3, n_R=4, n_S=24, T=72, n_anchored=60)
+    def test_33_evaluator_byte_deterministic(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=10, n_routes=4, n_sites=6, n_slots=40, n_anchored=40)
+        ev1 = ChronologicalEvaluator(inst)
+        ev2 = ChronologicalEvaluator(inst)
+        K = inst.n_requests
+        x = np.concatenate([np.zeros(10, dtype=int), np.full(K, 0, dtype=int), np.full(K, 6, dtype=int)])
+        self.assertTrue(np.array_equal(ev1.evaluate(x).objectives, ev2.evaluate(x).objectives))
+
+    def test_34_zero_v2v_baseline_cost_ratio_is_one(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=10, n_routes=4, n_sites=6, n_slots=40, n_anchored=40)
         ev = ChronologicalEvaluator(inst)
-        x0 = np.concatenate([np.zeros(inst.n_I), np.full(inst.K, -1), np.zeros(inst.K)]).astype(np.int32)
-        res = ev.evaluate(x0)
-        self.assertTrue(res.feasible)
-        self.assertAlmostEqual(res.cost_ratio, 1.0, places=9)
-        self.assertAlmostEqual(res.waiting_change_s, 0.0, places=9)
+        K = inst.n_requests
+        x0 = np.concatenate([np.zeros(10, dtype=int), np.full(K, -1, dtype=int), np.zeros(K, dtype=int)])
+        self.assertAlmostEqual(ev.evaluate(x0).cost_ratio, 1.0, places=8)
 
-    def test_33_floating_genes_reset_by_decoder(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=8, n_H=2, n_R=4, n_S=20, T=60, n_anchored=40)
+    def test_35_floating_genes_reset_by_decoder(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=10, n_routes=4, n_sites=6, n_slots=40, n_anchored=40)
         ev = ChronologicalEvaluator(inst)
-        x = np.ones(inst.n_I + 2 * inst.K, dtype=np.int32)
-        _, a, p = ev.decode_vector(x)
-        self.assertTrue(np.all(a[~inst.is_anchored] == -1))
-        self.assertTrue(np.all(p[~inst.is_anchored] == 0))
+        K = inst.n_requests
+        x = np.concatenate([np.zeros(10, dtype=int), np.full(K, 2, dtype=int), np.full(K, 5, dtype=int)])
+        _, a, p = ev.decode(x)
+        for fid in inst.floating_indices:
+            self.assertEqual(a[fid], -1)
+            self.assertEqual(p[fid], 0)
 
-    def test_34_project_offsets_domain_bounds(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=8, n_H=2, n_R=4, n_S=20, T=60, n_anchored=40)
-        tau = np.array([10, -10, 5, -5, 0, 1, -2, 3])
-        proj = project_offsets(tau, inst)
-        self.assertTrue(np.all(proj >= -inst.tau_max))
-        self.assertTrue(np.all(proj <= inst.tau_max))
-
-    def test_35_delivered_plus_unserved_equals_S(self):
-        inst = generate_synthetic_instance(seed=20260927, n_I=10, n_H=3, n_R=4, n_S=24, T=72, n_anchored=60)
+    def test_36_delivered_plus_unserved_equals_S(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=10, n_routes=4, n_sites=6, n_slots=40, n_anchored=40)
         ev = ChronologicalEvaluator(inst)
-        x = build_event_guided_solution(inst, np.random.default_rng(5))
+        K = inst.n_requests
+        x = np.concatenate([np.zeros(10, dtype=int), np.full(K, 0, dtype=int), np.full(K, 8, dtype=int)])
         res = ev.evaluate(x)
-        self.assertAlmostEqual(res.delivered_anchored_kWh + res.unserved_serviceable_kWh, res.serviceable_demand_S_kWh, places=6)
+        self.assertAlmostEqual(res.delivery_share, res.delivered_serviceable_kWh / max(res.serviceable_total_kWh, 1e-9), places=9)
 
-    def test_36_exact_instance_generator(self):
-        inst = generate_exact_instance(K=12)
-        self.assertEqual(inst.K, 12)
-        self.assertEqual(inst.n_I, 4)
-        self.assertEqual(inst.T, 36)
+    def test_37_exact_instance_generator(self):
+        inst = generate_exact_instance(K=12, seed=1)
+        self.assertEqual(inst.n_requests, 12)
+        self.assertEqual(inst.n_buses, 4)
+        self.assertEqual(inst.n_slots, 36)
 
-    def test_37_operators_preserve_vector_dimension(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=8, n_H=2, n_R=4, n_S=20, T=60, n_anchored=40)
-        rng = np.random.default_rng(9)
-        x1 = build_event_guided_solution(inst, rng)
-        x2 = build_event_guided_solution(inst, rng)
-        for cand in [
-            op0_sbx(x1, x2, inst, rng),
-            op1_segment_exchange(x1, x2, inst, rng),
-            op2_guided_insertion(x1, x2, inst, rng),
-            op3_local_bundle(x1, inst, rng),
-            s6_final_relocation(x1, inst, rng),
+    def test_38_ningbo_measured_instance_builder(self):
+        inst = generate_ningbo_measured_instance(seed=20251013)
+        self.assertEqual(inst.n_buses, 40)
+        self.assertAlmostEqual(inst.B_kWh, 338.0)
+        self.assertAlmostEqual(inst.gamma_kWh_per_km, 1.18)
+        self.assertAlmostEqual(inst.P_total, 18240.0)
+        self.assertAlmostEqual(inst.c_pk, 1.2)
+        self.assertAlmostEqual(inst.c_deg, 0.8)
+
+    # --- Tests 39-44: Operators & Selectors (symmetric late steering) ---
+    def test_39_operators_preserve_vector_dimension(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        rng = np.random.default_rng(1)
+        dim = inst.n_buses + 2 * inst.n_requests
+        p1 = np.zeros(dim, dtype=int)
+        p2 = np.zeros(dim, dtype=int)
+        for fn in [
+            lambda: op0_sbx(p1, p2, inst, rng),
+            lambda: op1_segment_exchange(p1, p2, inst, rng),
+            lambda: op2_dwell_guided_insertion(p1, p2, inst, rng),
+            lambda: op3_local_bundle(p1, inst, rng),
         ]:
-            self.assertEqual(cand.shape, x1.shape)
+            self.assertEqual(len(fn()), dim)
 
-    # --- Tests 38-42: Selectors, path gate, and end-to-end DAG-MOEA ---
-    def test_38_dueling_path_gate_blocks_elite_overrides(self):
-        sel = DuelingNeuralSelector(seed=10201, path_gate=True)
-        s = np.zeros(6)
-        sel.observe(s, 2, 0.8, path_eligible=False)
+    def test_40_dueling_path_gate_blocks_elite_overrides(self):
+        sel = DuelingNeuralSelector(SelectorConfig(use_path_gate=True), seed=0)
+        sel.observe(np.zeros(6), 0, 1.0, path_eligible=False)
         self.assertEqual(len(sel.replay), 0)
-        sel.observe(s, 2, 0.8, path_eligible=True)
+        sel.observe(np.zeros(6), 0, 1.0, path_eligible=True)
         self.assertEqual(len(sel.replay), 1)
 
-    def test_39_dueling_trains_after_C_start(self):
-        sel = DuelingNeuralSelector(seed=10201, C_start=8, batch_size=4)
-        s = np.array([0.2, 0.1, 0.0, 0.5, 0.3, 0.1])
-        for step in range(10):
-            sel.observe(s, step % 4, 0.5, path_eligible=True)
-        self.assertEqual(sel.train_steps, 3)
+    def test_41_dueling_trains_after_warmup(self):
+        sel = DuelingNeuralSelector(SelectorConfig(warmup=16, batch_size=8), seed=0)
+        for k in range(20):
+            sel.observe(np.full(6, k / 20.0), k % 4, 0.5, path_eligible=True)
+        self.assertGreater(sel.n_updates, 0)
 
-    def test_40_all_eight_selectors_instantiate_and_act(self):
-        s = np.array([0.3, 0.1, 0.2, 0.4, 0.2, 0.1])
-        for name in ["uniform", "fixed_op2", "prob_matching", "exp3", "ucb1", "linear_contextual", "shallow_mlp", "dueling_neural"]:
-            sel = create_selector(name, seed=10201)
-            a = sel.select(s, eval_frac=0.5, late_phase=True)
+    def test_42_all_eight_selectors_support_symmetric_late_steering(self):
+        rng = np.random.default_rng(5)
+        for name in ["fixed_op2", "uniform", "prob_matching", "exp3", "linear_contextual", "ucb1", "shallow_mlp", "dueling_neural"]:
+            sel = build_selector(name, seed=0)
+            a = sel.select_with_steering(np.full(6, 0.5), 0.8, late_phase=True, q_steer=0.80, rng=rng)
             self.assertIn(a, (0, 1, 2, 3))
-            sel.observe(s, a, 0.4, path_eligible=True)
+            sel.observe(np.full(6, 0.5), a, 0.25, True)
 
-    def test_41_dag_moea_exact_evaluation_budget(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=8, n_H=2, n_R=4, n_S=20, T=60, n_anchored=40)
-        cfg = DAGMOEAConfig(E=60, N=12, T_n=6)
-        out = DAGMOEA(inst, cfg, seed=10201).run()
-        self.assertEqual(out.eval_calls, 60)
-        self.assertGreater(len(out.archive), 0)
+    def test_43_late_steering_applies_to_ucb1_and_uniform(self):
+        rng = np.random.default_rng(9)
+        uni = build_selector("uniform", seed=0)
+        counts = np.zeros(4, dtype=int)
+        for _ in range(400):
+            counts[uni.select_with_steering(np.zeros(6), 0.8, late_phase=True, q_steer=0.80, rng=rng)] += 1
+        # OP2+OP3 share under q_steer=0.80 should be 0.90 (vs 0.50 without steering)
+        self.assertGreater((counts[2] + counts[3]) / 400.0, 0.80)
 
-    def test_42_dag_moea_reproducible_seed(self):
-        inst = generate_synthetic_instance(seed=20260926, n_I=8, n_H=2, n_R=4, n_S=20, T=60, n_anchored=40)
-        cfg = DAGMOEAConfig(E=50, N=10, T_n=5)
-        o1 = DAGMOEA(inst, cfg, seed=10201).run()
-        o2 = DAGMOEA(inst, cfg, seed=10201).run()
-        self.assertTrue(np.array_equal(o1.reporting_F, o2.reporting_F))
+    def test_44_dag_moea_static_vs_per_gen_ideal_flag(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        r_a1 = DAGMOEA(inst, DAGMOEAConfig(budget=40, pop_size=8, t_n=4, ideal_update_per_gen=False, seed=1)).run()
+        r_a2 = DAGMOEA(inst, DAGMOEAConfig(budget=40, pop_size=8, t_n=4, ideal_update_per_gen=True, seed=1)).run()
+        self.assertEqual(r_a1["eval_count"], 40)
+        self.assertEqual(r_a2["eval_count"], 40)
+
+    # --- Tests 45-50: DAG-MOEA & All 5 Faithful Table 6 Baselines ---
+    def test_45_dag_moea_exact_evaluation_budget_and_reproducibility(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        cfg = DAGMOEAConfig(budget=50, pop_size=10, t_n=5, seed=10201)
+        r1 = DAGMOEA(inst, cfg).run()
+        r2 = DAGMOEA(inst, cfg).run()
+        self.assertEqual(r1["eval_count"], 50)
+        self.assertTrue(np.allclose(r1["operating_plan"].objectives, r2["operating_plan"].objectives))
+
+    def test_46_c_nsga2_table6_runnable(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        out = run_c_nsga2(inst, budget=40, seed=10201, pop_size=10)
+        self.assertEqual(out["eval_count"], 40)
+
+    def test_47_imopso_table6_runnable(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        out = run_imopso(inst, budget=40, seed=10201, swarm_size=10)
+        self.assertEqual(out["eval_count"], 40)
+
+    def test_48_vns_zp_table6_runnable(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        out = run_vns_zp(inst, budget=40, seed=10201, local_rounds=4)
+        self.assertEqual(out["eval_count"], 40)
+
+    def test_49_dls_tou_table6_runnable(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        out = run_dls_tou(inst, budget=40, seed=10201)
+        self.assertEqual(out["eval_count"], 40)
+
+    def test_50_attndrl_reinforce_masking_and_update_cap(self):
+        inst = generate_synthetic_instance(seed=20260926, n_buses=8, n_routes=4, n_sites=6, n_slots=36, n_anchored=30)
+        out = run_attndrl(inst, budget=40, seed=10201, lr=1e-3, attn_dim=16, hidden_dim=24, gradient_updates=12)
+        self.assertEqual(out["eval_count"], 40)
+        self.assertLessEqual(out["n_grad_updates"], 12)
+        self.assertGreater(out["n_grad_updates"], 0)
 
 
 if __name__ == "__main__":

@@ -1,44 +1,60 @@
 """PaperCodeBUS: Dual-Duty Electric Bus Planning and DAG-MOEA Reference Implementation.
 
 Accompanying code for:
-"Coordinating passenger service and mobile energy delivery with dual-duty electric buses"
+"Idle layovers, active chargers: Coordinating passenger service and mobile energy delivery
+with dual-duty electric buses"
 (Transportation Research Part C: Emerging Technologies, TRC-26-03361).
 """
 
 from .allocator import (
+    ActiveClaim,
     AllocatorMode,
+    PriorityKeyMode,
     PriorityMode,
-    priority_key,
-    allocate_slot_energy,
+    allocate_site_slot,
     jain_fairness_index,
+    priority_key,
 )
-from .instances import ScenarioInstance, generate_synthetic_instance, generate_exact_instance
-from .evaluator import ChronologicalEvaluator, EvalResult, project_offsets
+from .evaluator import ChronologicalEvaluator, EvaluationResult
+from .instances import (
+    ChargingRequest,
+    ProblemInstance,
+    generate_exact_instance,
+    generate_ningbo_measured_instance,
+    generate_synthetic_instance,
+)
 from .scalarization import (
-    SignedTchebycheff,
+    compute_neighborhoods,
     das_dennis_directions,
     recenter_interior_directions,
+    scalarize_tchebycheff,
 )
-from .selector import DuelingNeuralSelector, create_selector
+from .selector import BaseOperatorSelector, DuelingNeuralSelector, SelectorConfig, build_selector
 from .solver import DAGMOEA, DAGMOEAConfig
 
 __all__ = [
+    "ActiveClaim",
     "AllocatorMode",
+    "PriorityKeyMode",
     "PriorityMode",
-    "priority_key",
-    "allocate_slot_energy",
+    "allocate_site_slot",
     "jain_fairness_index",
-    "ScenarioInstance",
+    "priority_key",
+    "ChargingRequest",
+    "ProblemInstance",
     "generate_synthetic_instance",
+    "generate_ningbo_measured_instance",
     "generate_exact_instance",
     "ChronologicalEvaluator",
-    "EvalResult",
-    "project_offsets",
-    "SignedTchebycheff",
+    "EvaluationResult",
+    "compute_neighborhoods",
     "das_dennis_directions",
     "recenter_interior_directions",
+    "scalarize_tchebycheff",
+    "BaseOperatorSelector",
     "DuelingNeuralSelector",
-    "create_selector",
+    "SelectorConfig",
+    "build_selector",
     "DAGMOEA",
     "DAGMOEAConfig",
 ]

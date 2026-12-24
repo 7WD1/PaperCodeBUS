@@ -1,301 +1,350 @@
-"""Contextual operator selection (Section 4.3, Eqs. 35-42) and comparison selectors.
+"""Contextual dueling neural operator selector and seven alternative selectors (Section 4.3, Table 13).
 
-Implements:
-- DuelingNeuralSelector: 6-dim context, ReLU width d_h = 32, dueling value/advantage
-  heads, epsilon-greedy + late steering, actual-path replay gate (excluding BE/IE),
-  summed Huber loss, momentum SGD (eta_lr = 2e-3, momentum = 0.9)
-- Comparison selectors evaluated in Table E10.1: Uniform, FixedOP2, ProbabilityMatching,
-  EXP3, UCB1, LinearContextualBandit, and ShallowMLPSelector.
+Implements Eqs. (36)-(44) of the revised manuscript:
+- 6-dimensional search context s_{i,g} (Eq. 36)
+- Dueling value/advantage network Q_theta(s, c) with hidden width d_h = 32 (Eq. 37)
+- Linearly decaying epsilon-greedy base policy pi^0 (Eq. 38); late-phase steering (Eq. 39)
+  is applied uniformly in solver.py across all adaptive selectors so no selector is confounded
+- Actual-path replay gate chi_e excluding BE/IE elite overrides (Eq. 42)
+- FIFO replay buffer (C_train = 10^4, warm-up C_start = 64, batch b = 32) and
+  summed Huber loss (delta_H = 1) with momentum SGD (lr = 2e-3, mu = 0.9) (Eqs. 43-44)
+- Seven alternative selectors benchmarked in Table 13:
+  Fixed OP2, Uniform, Probability Matching, EXP3 (Auer et al., 2002b),
+  Linear Contextual Bandit, UCB1 (Auer et al., 2002a), and Shallow MLP (16).
 """
 
 from __future__ import annotations
 
 from collections import deque
-from typing import Deque, List, Tuple
+from dataclasses import dataclass
+from typing import Deque, Optional, Tuple
 import numpy as np
 
 
-class BaseSelector:
-    """Common interface for adaptive operator selectors over |P| = 4 actions."""
+@dataclass
+class SelectorConfig:
+    n_actions: int = 4
+    state_dim: int = 6
+    hidden_dim: int = 32
+    eps_0: float = 0.30
+    eps_min: float = 0.15
+    q_steer: float = 0.80
+    lr: float = 2e-3
+    momentum: float = 0.90
+    huber_delta: float = 1.0
+    replay_cap: int = 10000
+    warmup: int = 64
+    batch_size: int = 32
+    init_biases: Tuple[float, float, float, float] = (0.0, 0.0, 0.30, 0.20)
+    use_path_gate: bool = True
 
-    def __init__(self, n_actions: int = 4, seed: int = 10201) -> None:
-        self.n_actions = n_actions
-        self.rng = np.random.default_rng(np.random.PCG64(seed))
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
+def apply_late_steering(probs: np.ndarray, q_steer: float = 0.80) -> np.ndarray:
+    """Eq. (39): redirect q_steer of OP0/OP1 mass equally to OP2/OP3 during late phase."""
+    out = np.asarray(probs, dtype=float).copy()
+    shift = q_steer * (out[0] + out[1])
+    out[0] *= (1.0 - q_steer)
+    out[1] *= (1.0 - q_steer)
+    out[2] += 0.5 * shift
+    out[3] += 0.5 * shift
+    s = out.sum()
+    return out / s if s > 0 else np.full(len(out), 1.0 / len(out))
+
+
+class BaseOperatorSelector:
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
         raise NotImplementedError
+
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        """Return base probability distribution over OP0..OP3 before symmetric late steering."""
+        raise NotImplementedError
+
+    def select_with_steering(
+        self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
+    ) -> int:
+        probs = self.action_probs(state, eval_frac)
+        if late_phase:
+            probs = apply_late_steering(probs, q_steer=q_steer)
+        return int(rng.choice(len(probs), p=probs))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         pass
 
 
-class UniformSelector(BaseSelector):
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        return int(self.rng.integers(0, self.n_actions))
+class FixedOP2Selector(BaseOperatorSelector):
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        return np.array([0.0, 0.0, 1.0, 0.0], dtype=float)
 
-
-class FixedOP2Selector(BaseSelector):
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
         return 2
 
+    def select_with_steering(
+        self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
+    ) -> int:
+        return 2  # Fixed OP2 always executes OP2 by definition
 
-class ProbabilityMatchingSelector(BaseSelector):
-    def __init__(self, n_actions: int = 4, seed: int = 10201, window: int = 100, p_min: float = 0.05) -> None:
-        super().__init__(n_actions, seed)
+
+class UniformSelector(BaseOperatorSelector):
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        return np.full(4, 0.25, dtype=float)
+
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(rng.integers(0, 4))
+
+
+class ProbabilityMatchingSelector(BaseOperatorSelector):
+    """Exponentially weighted probability matching with exploration floor p_min."""
+
+    def __init__(self, alpha: float = 0.15, p_min: float = 0.08) -> None:
+        self.alpha = alpha
         self.p_min = p_min
-        self.hist: List[Deque[float]] = [deque(maxlen=window) for _ in range(n_actions)]
+        self.q = np.array([0.0, 0.0, 0.1, 0.05], dtype=float)
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        rates = np.array([
-            float(np.mean(h)) if len(h) > 0 else 0.5 for h in self.hist
-        ], dtype=np.float64)
-        rates = np.maximum(rates, 1e-6)
-        probs = self.p_min + (1.0 - self.n_actions * self.p_min) * (rates / np.sum(rates))
-        return int(self.rng.choice(self.n_actions, p=probs))
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        pos = np.maximum(self.q - np.min(self.q) + 1e-4, 1e-4)
+        return self.p_min + (1.0 - 4.0 * self.p_min) * (pos / np.sum(pos))
+
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(rng.choice(4, p=self.action_probs(state, eval_frac)))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         if path_eligible:
-            self.hist[action].append(1.0 if reward > 0.0 else 0.0)
+            self.q[action] = (1.0 - self.alpha) * self.q[action] + self.alpha * reward
 
 
-class EXP3Selector(BaseSelector):
-    def __init__(self, n_actions: int = 4, seed: int = 10201, gamma: float = 0.95) -> None:
-        super().__init__(n_actions, seed)
-        self.gamma = gamma
-        self.weights = np.ones(n_actions, dtype=np.float64)
-        self._last_probs = np.full(n_actions, 1.0 / n_actions)
+class EXP3Selector(BaseOperatorSelector):
+    """EXP3 adversarial bandit (Auer et al., 2002b) with standard exploration rate gamma."""
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        w_sum = float(np.sum(self.weights))
-        probs = (1.0 - (1.0 - self.gamma)) * (self.weights / w_sum) + (1.0 - self.gamma) / self.n_actions
-        probs = probs / np.sum(probs)
+    def __init__(self, gamma: float = 0.10, eta: float = 0.12) -> None:
+        self.gamma = float(np.clip(gamma, 0.01, 0.50))
+        self.eta = float(eta)
+        self.log_weights = np.zeros(4, dtype=float)
+        self._last_probs = np.full(4, 0.25, dtype=float)
+
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        shifted = self.log_weights - np.max(self.log_weights)
+        w = np.exp(np.clip(shifted, -30.0, 0.0))
+        w_norm = w / np.sum(w)
+        probs = (1.0 - self.gamma) * w_norm + (self.gamma / 4.0)
         self._last_probs = probs
-        return int(self.rng.choice(self.n_actions, p=probs))
+        return probs
+
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(rng.choice(4, p=self.action_probs(state, eval_frac)))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         if not path_eligible:
             return
-        r_norm = float(np.clip(0.5 * (reward + 1.0), 0.0, 1.0))
-        est = r_norm / max(self._last_probs[action], 1e-6)
-        self.weights[action] *= np.exp(0.05 * est / self.n_actions)
-        self.weights = np.clip(self.weights, 1e-6, 1e6)
+        r01 = float(np.clip(0.5 * (reward + 1.0), 0.0, 1.0))
+        p_a = max(float(self._last_probs[action]), 1e-4)
+        est_reward = r01 / p_a
+        self.log_weights[action] += (self.eta * self.gamma / 4.0) * est_reward
+        self.log_weights -= np.max(self.log_weights)
 
 
-class UCB1Selector(BaseSelector):
-    """UCB1 adaptive operator selector (Auer et al., 2002; c = 1.4)."""
+class UCB1Selector(BaseOperatorSelector):
+    """UCB1 multi-armed bandit (Auer et al., 2002a)."""
 
-    def __init__(self, n_actions: int = 4, seed: int = 10201, c: float = 1.4) -> None:
-        super().__init__(n_actions, seed)
-        self.c = c
-        self.counts = np.zeros(n_actions, dtype=np.float64)
-        self.values = np.zeros(n_actions, dtype=np.float64)
+    def __init__(self, c_ucb: float = 0.8) -> None:
+        self.c_ucb = c_ucb
+        self.counts = np.zeros(4, dtype=float)
+        self.means = np.zeros(4, dtype=float)
         self.total = 0
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        for a in range(self.n_actions):
-            if self.counts[a] == 0:
-                return a
-        bonus = self.c * np.sqrt(np.log(max(2, self.total)) / self.counts)
-        return int(np.argmax(self.values + bonus))
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        unvisited = np.where(self.counts == 0)[0]
+        if len(unvisited) > 0:
+            probs = np.zeros(4, dtype=float)
+            probs[int(unvisited[0])] = 1.0
+            return probs
+        bonus = self.c_ucb * np.sqrt(np.log(max(self.total, 1)) / self.counts)
+        best = int(np.argmax(self.means + bonus))
+        probs = np.zeros(4, dtype=float)
+        probs[best] = 1.0
+        return probs
+
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(np.argmax(self.action_probs(state, eval_frac)))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         if not path_eligible:
             return
-        r_norm = float(np.clip(0.5 * (reward + 1.0), 0.0, 1.0))
         self.total += 1
         self.counts[action] += 1.0
-        n = self.counts[action]
-        self.values[action] += (r_norm - self.values[action]) / n
+        self.means[action] += (reward - self.means[action]) / self.counts[action]
 
 
-class LinearContextualSelector(BaseSelector):
-    """Ridge-regularized linear contextual bandit over the 6-dim search state."""
+class LinearContextualSelector(BaseOperatorSelector):
+    """Online ridge-regression contextual bandit (LinUCB-style) over the 6-dim search context."""
 
-    def __init__(self, d_s: int = 6, n_actions: int = 4, seed: int = 10201, eps: float = 0.15, lr: float = 0.02) -> None:
-        super().__init__(n_actions, seed)
-        self.eps = eps
-        self.lr = lr
-        self.W = np.zeros((n_actions, d_s + 1), dtype=np.float64)
+    def __init__(self, state_dim: int = 6, alpha: float = 0.25, lam: float = 1.0) -> None:
+        self.d = state_dim + 1
+        self.alpha = alpha
+        self.A_inv = [np.eye(self.d) / lam for _ in range(4)]
+        self.b = [np.zeros(self.d) for _ in range(4)]
 
-    def _feat(self, s: np.ndarray) -> np.ndarray:
-        return np.append(s, 1.0)
+    def _feat(self, state: np.ndarray) -> np.ndarray:
+        return np.concatenate([state, [1.0]])
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        if self.rng.random() < self.eps:
-            return int(self.rng.integers(0, self.n_actions))
-        scores = self.W @ self._feat(state)
-        return int(np.argmax(scores))
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        x = self._feat(state)
+        scores = np.zeros(4, dtype=float)
+        for a in range(4):
+            theta = self.A_inv[a] @ self.b[a]
+            unc = float(np.sqrt(max(1e-12, x @ self.A_inv[a] @ x)))
+            scores[a] = float(theta @ x) + self.alpha * unc
+        best = int(np.argmax(scores))
+        probs = np.zeros(4, dtype=float)
+        probs[best] = 1.0
+        return probs
+
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(np.argmax(self.action_probs(state, eval_frac)))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         if not path_eligible:
             return
         x = self._feat(state)
-        pred = float(np.dot(self.W[action], x))
-        err = np.clip(pred - reward, -1.0, 1.0)
-        self.W[action] -= self.lr * (err * x + 1e-4 * self.W[action])
+        Ainv = self.A_inv[action]
+        Ax = Ainv @ x
+        denom = 1.0 + float(x @ Ax)
+        self.A_inv[action] = Ainv - np.outer(Ax, Ax) / max(denom, 1e-12)
+        self.b[action] += reward * x
 
 
-class DuelingNeuralSelector(BaseSelector):
-    """Dueling neural operator selector (Section 4.3, Eqs. 35-42)."""
+class DuelingNeuralSelector(BaseOperatorSelector):
+    """Dueling MLP contextual selector (Eqs. 36-44, momentum SGD, summed Huber loss)."""
 
     def __init__(
         self,
-        d_s: int = 6,
-        d_h: int = 32,
-        n_actions: int = 4,
-        seed: int = 10201,
-        eps_0: float = 0.30,
-        eps_min: float = 0.15,
-        q_steer: float = 0.80,
-        b_2: float = 0.30,
-        b_3: float = 0.20,
-        C_train: int = 10000,
-        C_start: int = 64,
-        batch_size: int = 32,
-        delta_H: float = 1.0,
-        eta_lr: float = 2e-3,
-        momentum: float = 0.9,
+        cfg: Optional[SelectorConfig] = None,
+        seed: int = 0,
         dueling: bool = True,
-        path_gate: bool = True,
     ) -> None:
-        super().__init__(n_actions, seed)
-        self.d_s = d_s
-        self.d_h = d_h
-        self.eps_0 = eps_0
-        self.eps_min = eps_min
-        self.q_steer = q_steer
-        self.C_train = C_train
-        self.C_start = C_start
-        self.batch_size = batch_size
-        self.delta_H = delta_H
-        self.eta_lr = eta_lr
-        self.momentum = momentum
+        self.cfg = cfg or SelectorConfig()
         self.dueling = dueling
-        self.path_gate = path_gate
+        self.rng = np.random.default_rng(seed)
 
-        # Weights initialized with SD 0.35 (Section 5.1.2)
-        self.W1 = self.rng.normal(0.0, 0.35, size=(d_s, d_h))
-        self.b1 = np.zeros(d_h, dtype=np.float64)
-        self.Wv = self.rng.normal(0.0, 0.35, size=(d_h, 1))
-        self.bv = np.zeros(1, dtype=np.float64)
-        self.Wa = self.rng.normal(0.0, 0.35, size=(d_h, n_actions))
-        self.ba = np.array([0.0, 0.0, b_2, b_3], dtype=np.float64)[:n_actions]
+        d_s = self.cfg.state_dim
+        d_h = self.cfg.hidden_dim
+        n_a = self.cfg.n_actions
 
-        # Momentum velocity buffers
-        self.vW1 = np.zeros_like(self.W1)
-        self.vb1 = np.zeros_like(self.b1)
-        self.vWv = np.zeros_like(self.Wv)
-        self.vbv = np.zeros_like(self.bv)
-        self.vWa = np.zeros_like(self.Wa)
-        self.vba = np.zeros_like(self.ba)
+        self.W1 = self.rng.normal(0.0, np.sqrt(2.0 / d_s), size=(d_s, d_h))
+        self.b1 = np.zeros(d_h, dtype=float)
 
-        self.replay: Deque[Tuple[np.ndarray, int, float]] = deque(maxlen=C_train)
-        self.train_steps = 0
+        self.W_adv = self.rng.normal(0.0, np.sqrt(1.0 / d_h), size=(d_h, n_a))
+        self.b_adv = np.array(self.cfg.init_biases, dtype=float)
 
-    def forward(self, S: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Forward pass computing Eq. (36): Q(s, c) = V(s) + A(s, c) - mean_c' A(s, c')."""
-        z1 = S @ self.W1 + self.b1
+        self.W_val = self.rng.normal(0.0, np.sqrt(1.0 / d_h), size=(d_h, 1))
+        self.b_val = np.zeros(1, dtype=float)
+
+        self._v = {
+            name: np.zeros_like(arr)
+            for name, arr in [
+                ("W1", self.W1), ("b1", self.b1),
+                ("W_adv", self.W_adv), ("b_adv", self.b_adv),
+                ("W_val", self.W_val), ("b_val", self.b_val),
+            ]
+        }
+        self.replay: Deque[Tuple[np.ndarray, int, float]] = deque(maxlen=self.cfg.replay_cap)
+        self.n_updates = 0
+
+    def forward(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        z1 = states @ self.W1 + self.b1
         h = np.maximum(0.0, z1)
-        A = h @ self.Wa + self.ba
+        adv = h @ self.W_adv + self.b_adv
         if self.dueling:
-            V = h @ self.Wv + self.bv
-            Q = V + A - np.mean(A, axis=1, keepdims=True)
+            val = h @ self.W_val + self.b_val
+            q = val + adv - np.mean(adv, axis=1, keepdims=True)
         else:
-            Q = A
-        return Q, h, z1
+            q = adv
+        return q, h, z1
 
-    def select(self, state: np.ndarray, eval_frac: float, late_phase: bool = False) -> int:
-        """Select action via epsilon-greedy policy (Eq. 44) with late steering (Eq. 44)."""
-        Q, _, _ = self.forward(state.reshape(1, -1))
-        c_star = int(np.argmax(Q[0]))
-        eps = self.eps_min + (self.eps_0 - self.eps_min) * max(0.0, 1.0 - eval_frac)
-        probs = np.full(self.n_actions, eps / self.n_actions, dtype=np.float64)
-        probs[c_star] += 1.0 - eps
+    def action_probs(self, state: np.ndarray, eval_frac: float) -> np.ndarray:
+        """Eq. (38): base epsilon-greedy policy pi^0."""
+        q, _, _ = self.forward(state.reshape(1, -1))
+        best = int(np.argmax(q[0]))
+        eps = self.cfg.eps_min + (self.cfg.eps_0 - self.cfg.eps_min) * (1.0 - float(np.clip(eval_frac, 0.0, 1.0)))
+        n_a = self.cfg.n_actions
+        probs = np.full(n_a, eps / n_a, dtype=float)
+        probs[best] += 1.0 - eps
+        return probs
 
-        if late_phase and self.n_actions == 4:
-            # Eq. (38): redirect q_steer share of OP0/OP1 probability to OP2/OP3
-            p01_sum = probs[0] + probs[1]
-            probs[0] *= (1.0 - self.q_steer)
-            probs[1] *= (1.0 - self.q_steer)
-            probs[2] += 0.5 * self.q_steer * p01_sum
-            probs[3] += 0.5 * self.q_steer * p01_sum
-            probs = probs / np.sum(probs)
-
-        return int(self.rng.choice(self.n_actions, p=probs))
+    def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        return int(rng.choice(self.cfg.n_actions, p=self.action_probs(state, eval_frac)))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
-        """Path-gated replay insertion (Eqs. 40-41) and summed-Huber momentum SGD step (Eq. 44)."""
-        if self.path_gate and not path_eligible:
+        """Actual-path replay gate (Eq. 42) + FIFO insertion (Eq. 43) + Huber SGD (Eq. 44)."""
+        if self.cfg.use_path_gate and not path_eligible:
             return
-        self.replay.append((state.copy(), int(action), float(reward)))
-        if len(self.replay) < self.C_start:
+        self.replay.append((state.astype(float).copy(), int(action), float(reward)))
+        if len(self.replay) < self.cfg.warmup:
             return
 
-        # Mini-batch sampled with replacement
-        idx = self.rng.integers(0, len(self.replay), size=self.batch_size)
-        S = np.stack([self.replay[i][0] for i in idx], axis=0)
-        C = np.array([self.replay[i][1] for i in idx], dtype=np.int32)
-        Y = np.array([self.replay[i][2] for i in idx], dtype=np.float64)
+        idx = self.rng.integers(0, len(self.replay), size=self.cfg.batch_size)
+        batch = [self.replay[int(k)] for k in idx]
+        states = np.stack([b[0] for b in batch], axis=0)
+        actions = np.array([b[1] for b in batch], dtype=int)
+        targets = np.array([b[2] for b in batch], dtype=float)
 
-        Q, h, z1 = self.forward(S)
-        pred = Q[np.arange(self.batch_size), C]
-        u = pred - Y
-        # Summed Huber derivative (Eq. 42; Remark 2): clip(u, -delta_H, delta_H)
-        d_pred = np.clip(u, -self.delta_H, self.delta_H)
+        q, h, z1 = self.forward(states)
+        preds = q[np.arange(len(batch)), actions]
+        err = preds - targets
+        d_err = np.clip(err, -self.cfg.huber_delta, self.cfg.huber_delta)
 
-        dQ = np.zeros_like(Q)
-        dQ[np.arange(self.batch_size), C] = d_pred
+        dq = np.zeros_like(q)
+        dq[np.arange(len(batch)), actions] = d_err
 
         if self.dueling:
-            dV = np.sum(dQ, axis=1, keepdims=True)
-            dA = dQ - np.mean(dQ, axis=1, keepdims=True)
-            gWv = h.T @ dV
-            gbv = np.sum(dV, axis=0)
-            dh = dV @ self.Wv.T + dA @ self.Wa.T
+            dval = np.sum(dq, axis=1, keepdims=True)
+            dadv = dq - np.mean(dq, axis=1, keepdims=True)
+            gW_val = h.T @ dval
+            gb_val = np.sum(dval, axis=0)
+            dh = dadv @ self.W_adv.T + dval @ self.W_val.T
         else:
-            dA = dQ
-            gWv = np.zeros_like(self.Wv)
-            gbv = np.zeros_like(self.bv)
-            dh = dA @ self.Wa.T
+            dadv = dq
+            gW_val = np.zeros_like(self.W_val)
+            gb_val = np.zeros_like(self.b_val)
+            dh = dadv @ self.W_adv.T
 
-        gWa = h.T @ dA
-        gba = np.sum(dA, axis=0)
+        gW_adv = h.T @ dadv
+        gb_adv = np.sum(dadv, axis=0)
         dz1 = dh * (z1 > 0.0)
-        gW1 = S.T @ dz1
+        gW1 = states.T @ dz1
         gb1 = np.sum(dz1, axis=0)
 
-        # Momentum SGD (without dividing summed loss by batch size, Section 4.3)
-        for param, vel, grad in [
-            (self.W1, self.vW1, gW1),
-            (self.b1, self.vb1, gb1),
-            (self.Wa, self.vWa, gWa),
-            (self.ba, self.vba, gba),
-            (self.Wv, self.vWv, gWv),
-            (self.bv, self.vbv, gbv),
+        lr = self.cfg.lr
+        mu = self.cfg.momentum
+        for name, param, grad in [
+            ("W1", self.W1, gW1), ("b1", self.b1, gb1),
+            ("W_adv", self.W_adv, gW_adv), ("b_adv", self.b_adv, gb_adv),
+            ("W_val", self.W_val, gW_val), ("b_val", self.b_val, gb_val),
         ]:
-            vel[:] = self.momentum * vel - self.eta_lr * grad
-            param[:] += vel
+            self._v[name] = mu * self._v[name] + grad
+            param -= lr * self._v[name]
 
-        self.train_steps += 1
+        self.n_updates += 1
 
 
-def create_selector(name: str, seed: int = 10201) -> BaseSelector:
-    """Factory for all eight selectors compared in Table E10.1."""
+def build_selector(name: str, seed: int = 0, cfg: Optional[SelectorConfig] = None) -> BaseOperatorSelector:
+    """Factory for all eight selectors compared in Table 13."""
     key = name.lower()
-    if key == "dueling_neural":
-        return DuelingNeuralSelector(d_h=32, seed=seed, dueling=True, path_gate=True)
-    if key == "shallow_mlp":
-        return DuelingNeuralSelector(d_h=16, seed=seed, dueling=False, path_gate=True)
-    if key == "uniform":
-        return UniformSelector(seed=seed)
     if key == "fixed_op2":
-        return FixedOP2Selector(seed=seed)
+        return FixedOP2Selector()
+    if key == "uniform":
+        return UniformSelector()
     if key == "prob_matching":
-        return ProbabilityMatchingSelector(seed=seed)
+        return ProbabilityMatchingSelector()
     if key == "exp3":
-        return EXP3Selector(seed=seed)
-    if key == "ucb1":
-        return UCB1Selector(seed=seed)
+        return EXP3Selector()
     if key == "linear_contextual":
-        return LinearContextualSelector(seed=seed)
+        return LinearContextualSelector()
+    if key == "ucb1":
+        return UCB1Selector()
+    if key == "shallow_mlp":
+        scfg = cfg or SelectorConfig(hidden_dim=16)
+        scfg = SelectorConfig(**{**scfg.__dict__, "hidden_dim": 16})
+        return DuelingNeuralSelector(scfg, seed=seed, dueling=False)
+    if key == "dueling_neural":
+        return DuelingNeuralSelector(cfg or SelectorConfig(hidden_dim=32), seed=seed, dueling=True)
     raise ValueError(f"Unknown selector: {name}")

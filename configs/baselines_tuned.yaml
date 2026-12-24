@@ -1,62 +1,98 @@
-# Tuned baseline configurations (matched 24-config protocol on 3 dev instances x 2 seeds)
-# Matches Tables 6 and 7 of the revised manuscript
+# Matched 24-configuration tuning protocol & selected baselines (Section 5.1.3, Tables 6 & 7)
 tuning_protocol:
   configurations_per_method: 24
-  dev_instances: [20260901, 20260902, 20260903]
-  dev_seeds: [10301, 10302]
-  eval_budget: 6000
-  selection_criterion: "dev_pooled_hv_mean"
+  sampling: latin_hypercube
+  development_instances: [20260901, 20260902, 20260903]
+  development_seeds: [10301, 10302]
+  runs_per_method: 144
+  budget_per_run: 6000
 
-recent_baselines:
+published_baselines:
   C-NSGA-II:
     source: "Zhang et al. (2026)"
-    population: 100
-    clusters_k: 5
+    population_size: 100
+    k_clusters: 5
+    forced_cross_cluster_mating: true
     uniform_crossover_share: 0.40
     two_point_crossover_share: 0.60
-    late_local_search_trigger_remaining: 0.30
-    power_step_levels: [-2, -1, 1, 2]
+    late_local_search_remaining_budget: 0.30
+    late_power_steps: [-2, -1, 1, 2]
   IMOPSO:
     source: "Wang et al. (2026)"
     swarm_size: 100
+    k_clusters: 6
+    service_probability: 0.78
     inertia_start: 0.85
     inertia_end: 0.30
     c1: 1.6
     c2: 1.6
-    service_probability: 0.78
-    archive_cap: 200
-    insertion_probability: 0.25
+    crowding_archive_cap: 200
+    leader_selection: binary_tournament
+    max_coverage_insertion_rate: 0.25
   VNS-ZP:
     source: "Cen et al. (2025)"
-    local_search_rounds: 16
-    perturbation_strength: 1.2
-    N1_reassign_count: 24
-    N2_offset_step_effective: 2
-    N3_power_count: 40
+    N1_reassignment_reqs: 24
+    N2_offset_step: 2
+    N3_power_reqs: 40
     N3_power_step: 6
+    N4_perturbation_strength: 1.2
+    local_search_rounds: 16
     drop_to_unserved_prob: 0.20
   DLS-TOU:
     source: "Lu et al. (2025)"
     tariff_weight: 0.9
     distance_weight: 0.8
     occupancy_weight: 0.02
+    top_k_nondominated_labels: 3
     valley_retiming_share: 0.65
     perturbation_strength: 0.8
   AttnDRL:
     source: "Ding et al. (2025)"
     learning_rate: 1.0e-3
-    attention_width_d: 16
-    hidden_width: 24
-    gradient_updates: 900
-    greedy_episode_share: 0.10
+    attention_dim: 16
+    hidden_dim: 24
+    reinforce_gradient_updates: 900
+    baseline: median
+    infeasible_mask: "-inf"
     infeasible_reward: -6.0
-    learning_rate_sweep: [1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2]
+    greedy_episode_share: 0.10
 
-classic_city_methods:
-  NSGA-III: {source: "Deb & Jain (2014)", population: 80, directions: 91, archive_cap: 200}
-  MOEA/D: {source: "Zhang & Li (2007)", N: 80, neighborhood: 20, archive_cap: 200}
-  SPEA2-SDE: {source: "Li et al. (2014b)", offspring: 80, mating_archive: 100, report_cap: 200}
-  MOPSO: {source: "Coello Coello et al. (2004)", swarm: 80, repo_cap: 100, w: 0.6, c1: 1.4, c2: 1.4}
-  ALNS: {source: "Ropke & Pisinger (2006)", initial_solutions: 16, archive_cap: 200}
-  DDQN: {source: "van Hasselt et al. (2016)", gamma: 0.95, hidden: 48, replay: 10000, batch: 32}
-  GARP: {source: "Study-specific control", population: 80, archive_cap: 200, eta_SBX: 10}
+additional_city_methods:
+  NSGA-III:
+    population: 80
+    das_dennis_p: 12
+    archive_cap: 200
+    tuning_grid: {population: [60, 80, 100], mutation_rate: [0.05, 0.10, 0.20], eta_sbx: [10, 15, 20]}
+  MOEA/D:
+    population: 80
+    neighborhood: 20
+    archive_cap: 200
+    tuning_grid: {neighborhood: [15, 20, 30], scalarization: ["tchebycheff", "pbi"], nr_cap: [2, 4, 8]}
+  SPEA2-SDE:
+    offspring: 80
+    mating_archive: 100
+    reporting_cap: 200
+    tuning_grid: {offspring: [60, 80, 100], archive: [80, 100, 120], mutation_rate: [0.05, 0.10, 0.15]}
+  MOPSO:
+    swarm: 80
+    repo_cap: 100
+    w: 0.6
+    c1: 1.4
+    c2: 1.4
+    tuning_grid: {swarm: [60, 80, 100], w: [0.4, 0.6, 0.8], c1_c2: [1.2, 1.4, 1.8]}
+  ALNS:
+    init_solutions: 16
+    archive_cap: 200
+    tuning_grid: {destroy_rate: [0.10, 0.20, 0.30], reaction_factor: [0.1, 0.2, 0.4], temp_decay: [0.99, 0.995]}
+  DDQN:
+    gamma: 0.95
+    hidden_dim: 48
+    replay_cap: 10000
+    batch_size: 32
+    learning_rate: 1.0e-3
+    tuning_grid: {learning_rate: [3.0e-4, 1.0e-3, 3.0e-3], hidden_dim: [32, 48, 64], gamma: [0.90, 0.95, 0.99]}
+  GARP:
+    population: 80
+    archive_cap: 200
+    eta_sbx: 10
+    tuning_grid: {population: [60, 80, 100], crossover_rate: [0.7, 0.8, 0.9], mutation_rate: [0.05, 0.10, 0.20]}

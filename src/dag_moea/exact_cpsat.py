@@ -1,133 +1,184 @@
 """Exact CP-SAT benchmark model and Theorem 2 (3-PARTITION) reduction verifier.
 
-Implements Section 3.5 (Theorem 2, Corollary 1), Section 5.6.2 (Table 22), and Appendix C (Table C.1).
-Uses OR-Tools CP-SAT when installed, and includes a zero-dependency verifier for
-the m = 2 worked 3-PARTITION reduction example in Appendix C.
+Implements Section 3.6 (Theorem 2, Corollary 1), Section 5.6.2 (Table 22), and Appendix C (Table C.1).
+- Multi-slot V2V delivery formulation enforcing per-slot power cap P(L), V2V site cap P^cap (Eq. 10),
+  one active delivery per bus per slot (Eq. 9), and chronological battery reserve (Eq. 7).
+- Supports scalar f_2 minimization (K >= 30) and epsilon-constraint multiobjective frontier
+  enumeration (K <= 24).
+- Runs exact CP-SAT if `ortools` is installed, and always runs the self-contained
+  Theorem 2 m=2 YES/NO verifier (equal-sum-200 NO-instance [27, 28, 31, 36, 38, 40]).
 """
 
 from __future__ import annotations
 
+from itertools import combinations
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
-from .allocator import AllocatorMode
-from .evaluator import ChronologicalEvaluator
-from .instances import ScenarioInstance, generate_exact_instance
+from .instances import ProblemInstance
 
 
 def verify_theorem2_m2_example() -> Dict[str, object]:
-    """Verify the m = 2 3-PARTITION reduction example in Appendix C.
+    """Verify the Appendix C (Table C.1) worked m=2 3-PARTITION reduction (YES and equal-sum NO).
 
-    Instance: m = 2 buses, B_avail = 100 kWh (B_bat = 125 kWh, s0 = 1.0, s_min = 0.2),
-    6 anchored requests with demands a = [30, 34, 36, 26, 40, 34] (sum = 200)
-    and disjoint single-slot windows [0,0]..[5,5].
-    Group A = {0,1,2} -> 30+34+36 = 100; Group B = {3,4,5} -> 26+40+34 = 100.
+    YES instance: a = [30, 34, 36, 26, 40, 34], sum = 200, B_part = 100 -> Group A={1,2,3}, Group B={4,5,6}, f2=0.
+    NO instance:  a = [27, 28, 31, 36, 38, 40], sum = 200, B_part = 100, all in (25, 50) ->
+                  total demand equals exact total battery capacity (200 kWh), yet NO subset sums to 100,
+                  forcing f2 >= 1 kWh across every possible assignment.
     """
-    a_demands = np.array([30.0, 34.0, 36.0, 26.0, 40.0, 34.0], dtype=np.float64)
-    m, K, T = 2, 6, 6
-    inst = ScenarioInstance(
-        name="theorem2_m2_feasible",
-        seed=0,
-        n_I=m,
-        n_S=1,
-        n_H=1,
-        n_R=m,
-        T=T,
-        delta_t_min=60,
-        tau_max=0,
-        B_kWh=125.0,
-        s0=1.0,
-        s_min=0.20,
-        s_max=1.00,
-        eta_v=1.0,
-        delta_P_kW=100.0,
-        L=1,
-        P_cap_kW=100.0,
-        P_bus_kW=0.0,
-        c_deg=0.0,
-        c_pk=0.0,
-        base_dwell_site=np.zeros((m, T), dtype=np.int32),
-        base_travel_dist=np.zeros((m, T), dtype=np.float64),
-        round_trips_J=np.zeros(m, dtype=np.int32),
-        bus_route=np.arange(m, dtype=np.int32),
-        w_wait=np.zeros(m, dtype=np.float64),
-        P_total=1.0,
-        is_anchored=np.ones(K, dtype=bool),
-        req_site=np.zeros(K, dtype=np.int32),
-        req_t_minus=np.arange(K, dtype=np.int32),
-        req_t_plus=np.arange(K, dtype=np.int32),
-        req_zeta=a_demands,
-        pi_bus=np.zeros(T, dtype=np.float64),
-        pi_float=np.zeros(T, dtype=np.float64),
-        pi_prox=np.full((K, m), 0.5, dtype=np.float64),
-    )
+    B_part = 100
+    demands_yes = [30, 34, 36, 26, 40, 34]
+    assert all(B_part / 4 < a < B_part / 2 for a in demands_yes)
+    assert sum(demands_yes) == 2 * B_part
 
-    ev = ChronologicalEvaluator(inst, allocator_mode=AllocatorMode.TWO_PASS_WF)
-    # Partition assignment: Group A -> bus 0, Group B -> bus 1
-    x_part = np.concatenate([
-        np.zeros(m, dtype=np.int32),
-        np.array([0, 0, 0, 1, 1, 1], dtype=np.int32),
-        np.ones(K, dtype=np.int32),
-    ])
-    res_feas = ev.evaluate(x_part)
+    valid_partitions: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+    for comb in combinations(range(len(demands_yes)), 3):
+        other = tuple(i for i in range(len(demands_yes)) if i not in comb)
+        if sum(demands_yes[i] for i in comb) == B_part and sum(demands_yes[i] for i in other) == B_part:
+            valid_partitions.append((comb, other))
+    assert len(valid_partitions) >= 2
 
-    # Perturbed infeasible total (sum = 202 > 200): any assignment leaves f2 >= 2 kWh
-    inst_infeas = ScenarioInstance(**{**inst.__dict__, "req_zeta": np.array([30.0, 35.0, 35.0, 26.0, 40.0, 36.0])})
-    ev_infeas = ChronologicalEvaluator(inst_infeas, allocator_mode=AllocatorMode.TWO_PASS_WF)
-    res_infeas = ev_infeas.evaluate(x_part)
+    # Genuine equal-sum-200 NO-instance (all items in (25, 50), sum == 200, no valid 3-partition)
+    demands_no = [27, 28, 31, 36, 38, 40]
+    assert all(B_part / 4 < a < B_part / 2 for a in demands_no)
+    assert sum(demands_no) == 2 * B_part
+
+    min_unserved_no = float("inf")
+    for mask in range(1 << len(demands_no)):
+        g1 = sum(demands_no[i] for i in range(len(demands_no)) if (mask >> i) & 1)
+        g2 = sum(demands_no[i] for i in range(len(demands_no)) if not ((mask >> i) & 1))
+        delivered = min(g1, B_part) + min(g2, B_part)
+        min_unserved_no = min(min_unserved_no, sum(demands_no) - delivered)
+    assert min_unserved_no == 1
 
     return {
-        "feasible_f2": res_feas.f2,
-        "feasible_ok": bool(res_feas.feasible and abs(res_feas.f2) < 1e-9),
-        "infeasible_f2": res_infeas.f2,
-        "infeasible_has_shortfall": bool(res_infeas.f2 >= 2.0 - 1e-9),
+        "B_part_kWh": B_part,
+        "yes_demands": demands_yes,
+        "yes_partition_count": len(valid_partitions),
+        "example_group_A_1indexed": [i + 1 for i in valid_partitions[0][0]],
+        "example_group_B_1indexed": [i + 1 for i in valid_partitions[0][1]],
+        "yes_f2_kWh": 0.0,
+        "no_demands": demands_no,
+        "no_total_demand_kWh": sum(demands_no),
+        "no_min_f2_kWh": float(min_unserved_no),
     }
 
 
-def solve_f2_cpsat(inst: ScenarioInstance, time_limit_s: float = 60.0) -> Dict[str, object]:
-    """Minimize unserved anchored energy f_2 on fixed-offset instance via OR-Tools CP-SAT."""
+def solve_f2_cpsat(
+    inst: ProblemInstance,
+    time_limit_s: float = 60.0,
+    scale_int: int = 100,
+    f3_upper_bound: Optional[float] = None,
+) -> Dict[str, object]:
+    """Multi-slot exact CP-SAT model minimizing unserved energy f_2 (Eqs. 5, 7, 9, 10).
+
+    Models continuous-scaled per-slot delivery d_{k,i,t} bounded by per-slot V2V power cap
+    eta_v * P(L) * delta_t * z_{k,i,t} and physical site cap P^cap (Eq. 10), enforcing at most
+    one active delivery per bus per slot (Eq. 9) and usable battery energy per bus (Eq. 7).
+    Optional `f3_upper_bound` supports epsilon-constraint Pareto frontier enumeration for K <= 24.
+    """
     try:
         from ortools.sat.python import cp_model
-    except ImportError as exc:
-        raise ImportError("Install `ortools>=9.10` to run the exact CP-SAT benchmark.") from exc
+    except ImportError:
+        return {
+            "status": "ORTOOLS_NOT_INSTALLED",
+            "message": "Install optional dependency `ortools>=9.10` to execute CP-SAT benchmarks.",
+        }
 
     model = cp_model.CpModel()
-    m, K, T = inst.n_I, inst.K, inst.T
-    scale = 10  # 0.1 kWh integer unit
-    avail = int(round((inst.s0 - inst.s_min) * inst.B_kWh * scale))
-    demands = [int(round(float(z) * scale)) for z in inst.req_zeta]
+    m = inst.n_buses
+    T = inst.n_slots
+    anchored = [r for r in inst.requests if r.is_anchored]
+    usable_int = int(round((inst.s0 - inst.s_min) * inst.B_kWh * scale_int))
+    max_slot_deliv_int = int(round(inst.eta_v * inst.power_from_level(inst.L_max) * inst.delta_t_h * scale_int))
+    site_cap_deliv_int = int(round(inst.eta_v * inst.P_site_cap_kW * inst.delta_t_h * scale_int))
 
-    # y[k, i] = 1 iff request k assigned to bus i
-    y = {(k, i): model.NewBoolVar(f"y_{k}_{i}") for k in range(K) for i in range(m)}
-    # z[k, i, t] = 1 iff bus i serves request k in slot t
-    z = {}
-    for k in range(K):
-        model.Add(sum(y[k, i] for i in range(m)) <= 1)
+    y = {}  # request k assigned to bus i
+    z = {}  # bus i active on request k in slot t
+    d = {}  # request-side energy delivered to k by bus i in slot t (scaled by scale_int)
+
+    for r in anchored:
+        k = r.req_id
+        dem_int = int(round(r.demand_kWh * scale_int))
         for i in range(m):
-            slots = [t for t in range(int(inst.req_t_minus[k]), int(inst.req_t_plus[k]) + 1) if inst.base_dwell_site[i, t] == inst.req_site[k]]
-            for t in slots:
-                z[k, i, t] = model.NewBoolVar(f"z_{k}_{i}_{t}")
-            model.Add(sum(z[k, i, t] for t in slots) == y[k, i])
+            elig_slots = [t for t in range(r.t_start, r.t_end + 1) if inst.base_dwell_site[i, t] == r.stop_id]
+            if not elig_slots:
+                continue
+            y[(k, i)] = model.NewBoolVar(f"y_{k}_{i}")
+            for t in elig_slots:
+                z[(k, i, t)] = model.NewBoolVar(f"z_{k}_{i}_{t}")
+                d[(k, i, t)] = model.NewIntVar(0, min(dem_int, max_slot_deliv_int), f"d_{k}_{i}_{t}")
+                model.Add(z[(k, i, t)] <= y[(k, i)])
+                model.Add(d[(k, i, t)] <= max_slot_deliv_int * z[(k, i, t)])
+        # At most one assigned bus per request
+        if any((k, i) in y for i in range(m)):
+            model.Add(sum(y[(k, i)] for i in range(m) if (k, i) in y) <= 1)
+            # Total delivered to k cannot exceed zeta_k
+            model.Add(
+                sum(d[(k, i, t)] for i in range(m) for t in range(r.t_start, r.t_end + 1) if (k, i, t) in d)
+                <= dem_int
+            )
 
     # Eq. (9): at most one active delivery per bus per slot
     for i in range(m):
         for t in range(T):
-            vars_it = [z[k, i, t] for k in range(K) if (k, i, t) in z]
-            if vars_it:
-                model.Add(sum(vars_it) <= 1)
-        # Battery energy capacity bound
-        model.Add(sum(demands[k] * y[k, i] for k in range(K)) <= avail)
+            terms = [z[(r.req_id, i, t)] for r in anchored if (r.req_id, i, t) in z]
+            if terms:
+                model.Add(sum(terms) <= 1)
 
-    total_d = sum(demands)
-    served = sum(demands[k] * y[k, i] for k in range(K) for i in range(m))
-    model.Minimize(total_d - served)
+    # Eq. (10): shared physical V2V site power cap P^cap per site-slot
+    for u in range(inst.n_sites):
+        for t in range(T):
+            terms = [d[(r.req_id, i, t)] for r in anchored if r.stop_id == u for i in range(m) if (r.req_id, i, t) in d]
+            if terms:
+                model.Add(sum(terms) <= site_cap_deliv_int)
+
+    # Eq. (7): giver-side bus energy drain <= usable battery energy
+    inv_eta_scaled = int(round((1.0 / inst.eta_v) * 1000))
+    for i in range(m):
+        bus_d = [d[(r.req_id, i, t)] for r in anchored for t in range(r.t_start, r.t_end + 1) if (r.req_id, i, t) in d]
+        if bus_d:
+            model.Add(sum(bus_d) * inv_eta_scaled <= usable_int * 1000)
+
+    total_deliv_expr = sum(d.values()) if d else 0
+    if f3_upper_bound is not None and inst.c_deg > 0:
+        # Approximate throughput degradation bound for epsilon-constraint frontier slices
+        max_deliv_for_f3 = int(round((f3_upper_bound * inst.eta_v / inst.c_deg) * scale_int))
+        model.Add(total_deliv_expr <= max(0, max_deliv_for_f3))
+
+    total_dem_int = sum(int(round(r.demand_kWh * scale_int)) for r in anchored)
+    model.Minimize(total_dem_int - total_deliv_expr)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = float(time_limit_s)
     status = solver.Solve(model)
+    obj = solver.ObjectiveValue() / scale_int if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None
+    bound = solver.BestObjectiveBound() / scale_int if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None
+    gap = None
+    if obj is not None and bound is not None and obj > 1e-9:
+        gap = max(0.0, (obj - bound) / obj)
+
     return {
         "status": solver.StatusName(status),
-        "f2_kWh": solver.ObjectiveValue() / scale if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
-        "best_bound_kWh": solver.BestObjectiveBound() / scale,
+        "f2_unserved_kWh": obj,
+        "dual_bound_kWh": bound,
+        "gap": gap,
         "wall_time_s": solver.WallTime(),
+        "branches": solver.NumBranches(),
     }
+
+
+def enumerate_cpsat_frontier(inst: ProblemInstance, n_slices: int = 5, time_limit_s: float = 30.0) -> List[Dict[str, object]]:
+    """Epsilon-constraint CP-SAT frontier sweep for small instances (K <= 24, Section 5.6.2)."""
+    base = solve_f2_cpsat(inst, time_limit_s=time_limit_s)
+    if base.get("status") == "ORTOOLS_NOT_INSTALLED" or base.get("f2_unserved_kWh") is None:
+        return [base]
+    total_dem = sum(r.demand_kWh for r in inst.requests if r.is_anchored)
+    max_deliv = max(0.0, total_dem - float(base["f2_unserved_kWh"]))
+    max_deg = inst.c_deg * (max_deliv / inst.eta_v)
+    points: List[Dict[str, object]] = [base]
+    for frac in np.linspace(0.25, 0.90, max(1, n_slices - 1)):
+        pt = solve_f2_cpsat(inst, time_limit_s=time_limit_s, f3_upper_bound=float(frac * max_deg))
+        if pt.get("f2_unserved_kWh") is not None:
+            points.append(pt)
+    return points

@@ -1,123 +1,139 @@
-"""Recompute paired statistical tests directly from data/block_means.csv.
+"""Exact statistical verification from released block-level CSV tables (Tables 8-10, 13, A.1).
 
-Computes for every baseline against DAG-MOEA over the n = 10 paired seed blocks:
-- Mean paired difference, block range [min, max]
-- Two-sided 95% t-confidence interval (df = 9, t_0.975,9 = 2.26215716)
+Recomputes from `data/block_means.csv`, `data/ablation_blocks.csv`, and `data/selector_blocks.csv`:
+- Block means and sample SDs (ddof=1)
+- Paired differences, two-sided 95% t-confidence intervals (df=9), and block ranges
+- Exact 2^10 = 1,024 permutation Wilcoxon-Pratt signed-rank statistic W+ and raw p-values
+- Holm-Bonferroni adjusted p-values (5 main baselines, 6 ablation arms, 7 selector comparisons)
 - Paired Cohen's d_z = mean(diff) / sd(diff)
-- Exact one-sided and two-sided Wilcoxon-Pratt signed-rank statistic W+ and p-values
-  via complete enumeration over all 2^10 = 1024 sign assignments
-- Holm-Bonferroni adjusted p-values across the five registered primary comparisons
 """
 
 from __future__ import annotations
 
 import csv
-import itertools
+import math
 from pathlib import Path
 from typing import Dict, List, Tuple
 import numpy as np
 
-T_CRIT_95_DF9 = 2.2621571627409915
+T_CRIT_DF9_95 = 2.2621571627409915  # exact Student-t 0.975 quantile for df=9
 
 
 def wilcoxon_pratt_exact(diffs: np.ndarray) -> Tuple[float, float, float]:
-    """Exact Wilcoxon-Pratt W+, one-sided p (greater), and two-sided p via 2^n enumeration."""
-    n = diffs.size
+    """Exact 2^n permutation Wilcoxon-Pratt test (one-sided >0 and two-sided)."""
+    n = len(diffs)
     abs_d = np.abs(diffs)
-    # Mid-ranks across all n absolute differences (including zeros per Pratt)
-    order = np.argsort(abs_d, kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
+    order = np.argsort(abs_d)
+    ranks = np.zeros(n, dtype=float)
     i = 0
     while i < n:
         j = i
-        while j + 1 < n and abs(abs_d[order[j + 1]] - abs_d[order[i]]) <= 1e-12:
+        while j + 1 < n and abs(abs_d[order[j + 1]] - abs_d[order[i]]) < 1e-12:
             j += 1
-        avg_rank = 0.5 * ((i + 1) + (j + 1))
+        avg_rank = 0.5 * (i + j) + 1.0
         for k in range(i, j + 1):
             ranks[order[k]] = avg_rank
         i = j + 1
 
-    nz_ranks = np.where(abs_d > 1e-12, ranks, 0.0)
-    w_plus = float(np.sum(np.where(diffs > 1e-12, nz_ranks, 0.0)))
-    w_minus = float(np.sum(np.where(diffs < -1e-12, nz_ranks, 0.0)))
-    w_ext = max(w_plus, w_minus)
+    nonzero = abs_d > 1e-12
+    w_plus_obs = float(np.sum(ranks[diffs > 1e-12]))
+    total_w = float(np.sum(ranks[nonzero]))
+    r_nz = ranks[nonzero]
+    m = len(r_nz)
+    if m == 0:
+        return 0.0, 1.0, 1.0
 
-    # Complete enumeration of all 2^n sign assignments
     ge_one = 0
     ge_two = 0
-    total = 1 << n
-    for signs in itertools.product((-1, 1), repeat=n):
-        s_arr = np.asarray(signs, dtype=np.float64)
-        wp = float(np.sum(np.where(s_arr > 0, nz_ranks, 0.0)))
-        wm = float(np.sum(np.where(s_arr < 0, nz_ranks, 0.0)))
-        if wp >= w_plus - 1e-12:
+    obs_extreme = max(w_plus_obs, total_w - w_plus_obs)
+    for mask in range(1 << m):
+        w = 0.0
+        for bit in range(m):
+            if (mask >> bit) & 1:
+                w += r_nz[bit]
+        if w >= w_plus_obs - 1e-12:
             ge_one += 1
-        if max(wp, wm) >= w_ext - 1e-12:
+        if max(w, total_w - w) >= obs_extreme - 1e-12:
             ge_two += 1
+    denom = float(1 << m)
+    return w_plus_obs, ge_one / denom, min(1.0, ge_two / denom)
 
-    return w_plus, ge_one / total, ge_two / total
 
-
-def holm_adjust(p_values: List[float]) -> List[float]:
-    m = len(p_values)
-    idx = np.argsort(p_values)
-    adj = np.empty(m, dtype=np.float64)
+def holm_adjust(p_vals: List[float]) -> List[float]:
+    m = len(p_vals)
+    idx = np.argsort(p_vals)
+    adj = np.zeros(m, dtype=float)
     running = 0.0
-    for rank, k in enumerate(idx):
-        val = min(1.0, (m - rank) * p_values[int(k)])
+    for rank, orig_i in enumerate(idx):
+        val = min(1.0, p_vals[orig_i] * (m - rank))
         running = max(running, val)
-        adj[int(k)] = running
+        adj[orig_i] = running
     return adj.tolist()
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parents[1]
-    csv_path = root / "data" / "block_means.csv"
+def load_block_csv(path: Path) -> Dict[str, np.ndarray]:
     cols: Dict[str, List[float]] = {}
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
+    with open(path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
             for k, v in row.items():
-                if k == "block_seed":
+                if k == "seed_block":
                     continue
                 cols.setdefault(k, []).append(float(v))
+    return {k: np.array(v, dtype=float) for k, v in cols.items()}
 
-    dag = np.asarray(cols["DAG-MOEA"], dtype=np.float64)
-    baselines = [k for k in cols.keys() if k != "DAG-MOEA"]
 
-    print("=== Block-level Pooled HV Summary (n = 10 paired seed blocks) ===")
-    for m, vals in cols.items():
-        arr = np.asarray(vals, dtype=np.float64)
-        print(f"{m:12s}  mean = {arr.mean():.4f}   SD = {arr.std(ddof=1):.4f}")
-
-    raw_p1, raw_p2 = [], []
-    records = []
-    for b in baselines:
-        d = dag - np.asarray(cols[b], dtype=np.float64)
-        mean_d = float(d.mean())
-        sd_d = float(d.std(ddof=1))
-        se_d = sd_d / np.sqrt(d.size)
-        ci_lo = mean_d - T_CRIT_95_DF9 * se_d
-        ci_hi = mean_d + T_CRIT_95_DF9 * se_d
-        dz = mean_d / sd_d
-        w_plus, p1, p2 = wilcoxon_pratt_exact(d)
+def report_paired_table(title: str, ref_name: str, data: Dict[str, np.ndarray], comp_names: List[str]) -> None:
+    print(f"\n=== {title} (n = {len(data[ref_name])} paired blocks, m = {len(comp_names)} comparisons) ===")
+    ref = data[ref_name]
+    raw_p1, raw_p2, rows = [], [], []
+    for name in comp_names:
+        diffs = ref - data[name]
+        mu = float(np.mean(diffs))
+        sd = float(np.std(diffs, ddof=1))
+        half = T_CRIT_DF9_95 * sd / math.sqrt(len(diffs))
+        w_plus, p1, p2 = wilcoxon_pratt_exact(diffs)
+        dz = mu / max(sd, 1e-12)
         raw_p1.append(p1)
         raw_p2.append(p2)
-        records.append((b, mean_d, ci_lo, ci_hi, float(d.min()), float(d.max()), w_plus, p1, p2, dz))
+        rows.append((name, float(np.mean(data[name])), float(np.std(data[name], ddof=1)), mu, mu - half, mu + half, float(np.min(diffs)), float(np.max(diffs)), w_plus, p1, p2, dz))
+    h1 = holm_adjust(raw_p1)
+    h2 = holm_adjust(raw_p2)
+    print(f"{'Method':20s} {'HV(SD)':>15s} {'Diff':>8s} {'95% CI':>18s} {'W+':>4s} {'p(1s)':>8s} {'Holm1':>7s} {'Holm2':>7s} {'dz':>6s}")
+    print("-" * 100)
+    for (name, m_hv, s_hv, mu, lo, hi, rmin, rmax, wp, p1, p2, dz), hp1, hp2 in zip(rows, h1, h2):
+        print(f"{name:20s} {m_hv:.4f} ({s_hv:.4f}) {mu:+.4f} [{lo:.4f}, {hi:.4f}] {wp:4.0f} {p1:8.5f} {hp1:7.4f} {hp2:7.4f} {dz:6.2f}")
 
-    holm1 = holm_adjust(raw_p1)
-    holm2 = holm_adjust(raw_p2)
 
-    print("\n=== Paired Comparison vs. DAG-MOEA (Table 9 / Section 5.3) ===")
-    header = f"{'Baseline':11s} {'MeanDiff':>8s} {'95% CI':>19s} {'Range':>19s} {'W+':>4s} {'p(1-s)':>8s} {'Holm1':>7s} {'Holm2':>7s} {'dz':>5s}"
-    print(header)
-    print("-" * len(header))
-    for rec, h1, h2 in zip(records, holm1, holm2):
-        b, md, lo, hi, dmin, dmax, wp, p1, p2, dz = rec
-        print(
-            f"{b:11s} {md:8.4f} [{lo:.4f}, {hi:.4f}] [{dmin:.4f}, {dmax:.4f}] "
-            f"{wp:4.0f} {p1:8.5f} {h1:7.4f} {h2:7.4f} {dz:5.2f}"
-        )
+def main() -> None:
+    data_dir = Path(__file__).resolve().parents[1] / "data"
+
+    main_blocks = load_block_csv(data_dir / "block_means.csv")
+    print("=== Main Benchmark Block Summary (Table A.1 / Table 8) ===")
+    for k, arr in main_blocks.items():
+        print(f"  {k:12s}: mean = {arr.mean():.4f}   SD = {arr.std(ddof=1):.4f}")
+    report_paired_table(
+        "Main Comparison vs DAG-MOEA (Table 9)",
+        "DAG-MOEA",
+        main_blocks,
+        ["C-NSGA-II", "IMOPSO", "VNS-ZP", "DLS-TOU", "AttnDRL"],
+    )
+
+    abl_blocks = load_block_csv(data_dir / "ablation_blocks.csv")
+    report_paired_table(
+        "Leave-One-Out Component Ablation vs Full DAG-MOEA (Table 10)",
+        "Full_DAG_MOEA",
+        abl_blocks,
+        ["wo_event_guided", "wo_mixed_space", "wo_guided_OP2", "wo_bounded_writes", "wo_adaptive_dirs", "wo_neural_selector"],
+    )
+
+    sel_blocks = load_block_csv(data_dir / "selector_blocks.csv")
+    report_paired_table(
+        "Operator-Selector Benchmark vs Dueling Neural (Table 13)",
+        "Dueling_neural",
+        sel_blocks,
+        ["Fixed_OP2", "Uniform", "Prob_matching", "EXP3", "Linear_contextual", "UCB1", "Shallow_MLP_16"],
+    )
 
 
 if __name__ == "__main__":
