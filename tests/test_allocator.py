@@ -1,4 +1,4 @@
-"""68 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
+"""74 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, all 13 methods, OP2 masking, CP-SAT frontier, and DAG-MOEA."""
 
 from __future__ import annotations
 

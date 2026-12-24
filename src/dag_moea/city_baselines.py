@@ -7,7 +7,7 @@ evaluation budget used by DAG-MOEA and the five primary baselines in `baselines.
 3. SPEA2-SDE (Li et al., 2014b): strength Pareto fitness + Shift-Based Density Estimation (SDE).
 4. MOPSO (Coello Coello et al., 2004): archive-guided multiobjective particle swarm with turbulence.
 5. ALNS (Ropke & Pisinger, 2006): adaptive destroy-repair operators with simulated annealing acceptance.
-6. DDQN (van Hasselt et al., 2016): double Q-learning linear policy with target network & epsilon decay.
+6. DDQN (van Hasselt et al., 2016): double Q-learning 1-hidden-layer 48-unit ReLU Q-network with 10,000-entry FIFO experience replay, batch size 32, target network & epsilon decay.
 7. GARP (study-specific genetic control): standard GA with random-priority request assignment decoding.
 """
 
