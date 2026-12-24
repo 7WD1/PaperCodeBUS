@@ -123,14 +123,15 @@ class NSGA3Baseline:
         return [combined[i] for i in selected[: self.pop_size]]
 
     def run(self) -> Dict[str, object]:
-        W, _ = das_dennis_directions(H=self.H, M=3, N=self.pop_size)
+        n_dirs = (self.H + 2) * (self.H + 1) // 2  # Full 91 Das-Dennis vectors for p=H=12 (Table 7)
+        W, _ = das_dennis_directions(H=self.H, M=3, N=n_dirs)
         pop, archive, fallback = _init_population(self.inst, self.evaluator, self.pop_size, self.budget, self.rng)
         while self.evaluator.eval_count < self.budget:
             offspring: List[ArchiveEntry] = []
             n_gen = min(self.pop_size, self.budget - self.evaluator.eval_count)
             for _ in range(n_gen):
                 i1, i2 = int(self.rng.integers(0, len(pop))), int(self.rng.integers(0, len(pop)))
-                child = op0_sbx(pop[i1].x, pop[i2].x, self.inst, self.rng)
+                child = op0_sbx(pop[i1].x, pop[i2].x, self.inst, self.rng, eta_sbx=self.eta_sbx)
                 if self.rng.random() < self.mut_rate * 4.0:
                     child = power_mutation(child, self.inst, self.rng, p_gene=self.mut_rate)
                 child = composite_perturbation(child, self.inst, self.rng, strength=0.6)
@@ -173,7 +174,9 @@ class MOEADBaseline:
             d1 = max(0.0, float(np.dot(fn, wn)))
             d2 = float(np.linalg.norm(fn - d1 * wn))
             return d1 + 5.0 * d2
-        return scalarize_tchebycheff(f, w, z, s, is_boundary=False, signed=True)
+        return scalarize_tchebycheff(
+            f, w, z, s, is_boundary=False, signed=(self.scalarization == "signed_tchebycheff")
+        )
 
     def run(self) -> Dict[str, object]:
         N = min(self.pop_size, self.budget)
@@ -337,6 +340,11 @@ class MOPSOBaseline:
                 )
                 vel[i] = np.clip(v, -6.0, 6.0)
                 cand = np.rint(pop[i].x + vel[i]).astype(int)
+                n_b = self.inst.n_buses
+                K = self.inst.n_requests
+                cand[:n_b] = self.inst.project_offsets(cand[:n_b])
+                cand[n_b : n_b + K] = np.clip(cand[n_b : n_b + K], -1, n_b - 1)
+                cand[n_b + K :] = np.clip(cand[n_b + K :], 0, self.inst.L_max)
                 if self.rng.random() < self.turbulence:
                     cand = composite_perturbation(cand, self.inst, self.rng, strength=0.8)
                 res = self.evaluator.evaluate(cand)
@@ -588,7 +596,11 @@ class GARPBaseline:
                 p1 = pop[i1] if (ranks[i1], -crowd[i1]) <= (ranks[i2], -crowd[i2]) else pop[i2]
                 j1, j2 = int(self.rng.integers(0, len(pop))), int(self.rng.integers(0, len(pop)))
                 p2 = pop[j1] if (ranks[j1], -crowd[j1]) <= (ranks[j2], -crowd[j2]) else pop[j2]
-                child = op0_sbx(p1.x, p2.x, self.inst, self.rng) if self.rng.random() < self.cx_rate else p1.x.copy()
+                child = (
+                    op0_sbx(p1.x, p2.x, self.inst, self.rng, eta_sbx=10.0)
+                    if self.rng.random() < self.cx_rate
+                    else p1.x.copy()
+                )
                 if self.rng.random() < self.mut_rate * 5.0:
                     child = power_mutation(child, self.inst, self.rng, p_gene=self.mut_rate)
                 res = self.evaluator.evaluate(child)

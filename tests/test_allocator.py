@@ -750,6 +750,14 @@ class TestPaperCodeBUS(unittest.TestCase):
         ddqn_def = DDQNBaseline(inst)
         self.assertEqual((ddqn_def.hidden_dim, ddqn_def.gamma, ddqn_def.replay_cap, ddqn_def.batch_size), (48, 0.95, 10000, 32))
         self.assertEqual((GARPBaseline(inst).cx_rate, GARPBaseline(inst).mut_rate), (0.80, 0.05))
+        # Verify MOEA/D distinguishes unsigned vs. signed Tchebycheff scalarization (Table 7)
+        m_abs = MOEADBaseline(inst, scalarization="tchebycheff")
+        m_sgn = MOEADBaseline(inst, scalarization="signed_tchebycheff")
+        f_below = np.array([-10.0, 5.0, 5.0])
+        w_vec = np.array([0.5, 0.25, 0.25])
+        z_ref = np.array([0.0, 0.0, 0.0])
+        s_vec = np.array([10.0, 10.0, 10.0])
+        self.assertGreater(m_abs._scalar(f_below, w_vec, z_ref, s_vec), m_sgn._scalar(f_below, w_vec, z_ref, s_vec))
         for name, cls in CITY_BASELINE_REGISTRY.items():
             kwargs = {"budget": 40, "seed": 10201}
             if name in ("NSGA-III", "MOEA/D", "SPEA2-SDE", "GARP"):
