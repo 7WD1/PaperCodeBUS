@@ -14,7 +14,13 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from dag_moea.instances import DIURNAL_PROFILE_20, ROUTE_TOTAL_LOADS
+from dag_moea.instances import (
+    DIURNAL_PROFILE_20,
+    ROUTE_TOTAL_LOADS,
+    generate_city_instance,
+    generate_ningbo_measured_instance,
+    generate_synthetic_instance,
+)
 
 
 def main() -> None:
@@ -203,6 +209,76 @@ def main() -> None:
     check(int(nm_cfg["avl_valid_layovers"]) == 9642, "YAML avl_valid_layovers != 9642")
     check(int(nm_cfg["depot_sessions"]) == 1126, "YAML depot_sessions != 1126")
     check(int(nm_cfg["apc_total_weight_P"]) == 18240, "YAML apc_total_weight_P != 18240")
+
+    # 11. BMS weighted bin means, Table 7 YAML grid >= 24, per_run_operational.csv, & exact Table B.1/19 instances
+    bms_n = sum(int(r["session_count"]) for r in bms_rows)
+    bms_e = sum(int(r["session_count"]) * float(r["mean_energy_kWh"]) for r in bms_rows) / bms_n
+    bms_p = sum(int(r["session_count"]) * float(r["mean_power_kW"]) for r in bms_rows) / bms_n
+    bms_d = sum(int(r["session_count"]) * float(r["mean_duration_h"]) for r in bms_rows) / bms_n
+    check(abs(bms_e - 112.4) < 0.05, f"BMS weighted energy {bms_e:.3f} != 112.4")
+    check(abs(bms_p - 82.6) < 0.05, f"BMS weighted power {bms_p:.3f} != 82.6")
+    check(abs(bms_d - 1.36) < 0.005, f"BMS weighted duration {bms_d:.4f} != 1.36")
+
+    bt_path = Path(__file__).resolve().parents[1] / "configs" / "baselines_tuned.yaml"
+    with open(bt_path, encoding="utf-8") as f:
+        bt = yaml.safe_load(f)
+    for m_name, m_cfg in bt["additional_city_methods"].items():
+        grid = m_cfg["tuning_grid"]
+        combos = 1
+        for v in grid.values():
+            combos *= len(v)
+        check(combos >= 24, f"Table 7 YAML grid for {m_name} has only {combos} < 24 combinations")
+
+    with open(data_dir / "per_run_operational.csv", encoding="utf-8") as f:
+        pro_rows = list(csv.DictReader(f))
+    check(len(pro_rows) == 180, f"per_run_operational.csv has {len(pro_rows)} != 180 rows")
+    op_map = {r["method"]: r for r in op_rows}
+    for m in ["DAG-MOEA", "C-NSGA-II", "IMOPSO", "VNS-ZP", "DLS-TOU", "AttnDRL"]:
+        m_rows = [r for r in pro_rows if r["method"] == m]
+        check(len(m_rows) == 30, f"{m} per_run_operational rows != 30")
+        d_arr = np.array([float(r["delivered_kWh"]) for r in m_rows])
+        w_arr = np.array([float(r["delta_wait_s"]) for r in m_rows])
+        c_arr = np.array([float(r["cost_ratio"]) for r in m_rows])
+        e_arr = np.array([int(r["eligible"]) for r in m_rows])
+        expected_e = np.array([int(row[m]) for row in elig_rows])
+        check(bool(np.array_equal(e_arr, expected_e)), f"{m} per_run_operational eligibility mismatch")
+        check(abs(d_arr.mean() - float(op_map[m]["deliv_all_kWh"])) < 0.06, f"{m} raw deliv mean mismatch")
+        check(abs(d_arr.std(ddof=1) - float(op_map[m]["deliv_all_sd"])) < 0.06, f"{m} raw deliv SD mismatch")
+        check(abs(w_arr.mean() - float(op_map[m]["wait_all_s"])) < 0.06, f"{m} raw wait mean mismatch")
+        check(abs(w_arr.std(ddof=1) - float(op_map[m]["wait_all_sd"])) < 0.06, f"{m} raw wait SD mismatch")
+        check(abs(c_arr.mean() - float(op_map[m]["cost_all"])) < 0.0006, f"{m} raw cost mean mismatch")
+        check(abs(c_arr.std(ddof=1) - float(op_map[m]["cost_all_sd"])) < 0.0006, f"{m} raw cost SD mismatch")
+        # Verify eligibility constraint parity on every single row
+        for row in m_rows:
+            if int(row["eligible"]) == 1:
+                check(float(row["delta_wait_s"]) <= 1e-8 and float(row["cost_ratio"]) <= 1.10 + 1e-9, f"{m} eligible row violates bounds")
+            else:
+                check(float(row["delta_wait_s"]) > 0.0 or float(row["cost_ratio"]) > 1.10, f"{m} fallback row satisfies bounds")
+    # Table B.1 per-instance DAG-MOEA delivery means from per_run_operational.csv
+    for sid, exp_d in [("20260926", 1706.4), ("20260927", 1779.8), ("20260928", 1655.2)]:
+        sub = [float(r["delivered_kWh"]) for r in pro_rows if r["method"] == "DAG-MOEA" and r["instance_seed"] == sid]
+        check(abs(np.mean(sub) - exp_d) < 0.06, f"DAG-MOEA {sid} mean {np.mean(sub):.2f} != {exp_d}")
+
+    # Exact benchmark realization checks (Table B.1, Tables 17-18, Table 19)
+    for sid, exp_t, exp_f, exp_a, exp_s, exp_S in [
+        (20260926, 409, 216, 13041.6, 126, 1846.3),
+        (20260927, 421, 248, 13118.2, 132, 1912.7),
+        (20260928, 397, 204, 12925.4, 126, 1793.5),
+    ]:
+        inst = generate_synthetic_instance(seed=sid)
+        serv = inst.serviceable_anchored_ids()
+        check(int(inst.bus_round_trips.sum()) == exp_t, f"Synth {sid} trips != {exp_t}")
+        check(len(inst.floating_indices) == exp_f, f"Synth {sid} float != {exp_f}")
+        check(abs(sum(r.demand_kWh for r in inst.requests if r.is_anchored) - exp_a) < 0.15, f"Synth {sid} anch_kWh mismatch")
+        check(len(serv) == exp_s, f"Synth {sid} serv != {exp_s}")
+        check(abs(sum(inst.requests[k].demand_kWh for k in serv) - exp_S) < 0.15, f"Synth {sid} S != {exp_S}")
+    for ckey, exp_s, exp_S in [("ningbo", 62, 912.6), ("new_taipei", 68, 1024.8)]:
+        ci = generate_city_instance(ckey)
+        cserv = ci.serviceable_anchored_ids()
+        check(len(cserv) == exp_s and abs(sum(ci.requests[k].demand_kWh for k in cserv) - exp_S) < 0.15, f"City {ckey} serv/S mismatch")
+    nm = generate_ningbo_measured_instance(20251013)
+    nm_serv = nm.serviceable_anchored_ids()
+    check(len(nm_serv) == 158 and abs(sum(nm.requests[k].demand_kWh for k in nm_serv) - 2318.6) < 0.15, "Ningbo-Measured serv/S mismatch")
 
     if failures:
         print(f"AUDIT FAILED ({len(failures)} failures out of {checks} checks):")

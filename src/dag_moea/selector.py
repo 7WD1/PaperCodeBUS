@@ -52,6 +52,9 @@ def apply_late_steering(probs: np.ndarray, q_steer: float = 0.80) -> np.ndarray:
 
 
 class BaseOperatorSelector:
+    _last_base_probs: np.ndarray = np.full(4, 0.25, dtype=float)
+    _last_steered_probs: np.ndarray = np.full(4, 0.25, dtype=float)
+
     def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
         raise NotImplementedError
 
@@ -62,9 +65,10 @@ class BaseOperatorSelector:
     def select_with_steering(
         self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
     ) -> int:
-        probs = self.action_probs(state, eval_frac)
-        if late_phase:
-            probs = apply_late_steering(probs, q_steer=q_steer)
+        base_probs = self.action_probs(state, eval_frac)
+        self._last_base_probs = base_probs.copy()
+        probs = apply_late_steering(base_probs, q_steer=q_steer) if late_phase else base_probs
+        self._last_steered_probs = probs.copy()
         return int(rng.choice(len(probs), p=probs))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
@@ -76,11 +80,15 @@ class FixedOP2Selector(BaseOperatorSelector):
         return np.array([0.0, 0.0, 1.0, 0.0], dtype=float)
 
     def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
+        self._last_base_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=float)
+        self._last_steered_probs = self._last_base_probs.copy()
         return 2
 
     def select_with_steering(
         self, state: np.ndarray, eval_frac: float, late_phase: bool, q_steer: float, rng: np.random.Generator
     ) -> int:
+        self._last_base_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=float)
+        self._last_steered_probs = self._last_base_probs.copy()
         return 2  # Fixed OP2 always executes OP2 by definition
 
 
@@ -130,13 +138,17 @@ class EXP3Selector(BaseOperatorSelector):
         return probs
 
     def select(self, state: np.ndarray, eval_frac: float, rng: np.random.Generator) -> int:
-        return int(rng.choice(4, p=self.action_probs(state, eval_frac)))
+        probs = self.action_probs(state, eval_frac)
+        self._last_base_probs = probs.copy()
+        self._last_steered_probs = probs.copy()
+        return int(rng.choice(4, p=probs))
 
     def observe(self, state: np.ndarray, action: int, reward: float, path_eligible: bool = True) -> None:
         if not path_eligible:
             return
         r01 = float(np.clip(0.5 * (reward + 1.0), 0.0, 1.0))
-        p_a = max(float(self._last_probs[action]), 1e-4)
+        # Use actual sampling probability (post-steering in late phase) for unbiased importance weighting
+        p_a = max(float(self._last_steered_probs[action]), 1e-4)
         est_reward = r01 / p_a
         self.log_weights[action] += (self.eta * self.gamma / 4.0) * est_reward
         self.log_weights -= np.max(self.log_weights)

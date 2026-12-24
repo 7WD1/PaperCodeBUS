@@ -67,7 +67,7 @@ additional_city_methods:
     population: 80
     neighborhood: 20
     archive_cap: 200
-    tuning_grid: {neighborhood: [15, 20, 30], scalarization: ["tchebycheff", "pbi"], nr_cap: [2, 4, 8]}
+    tuning_grid: {neighborhood: [15, 20, 30], scalarization: ["tchebycheff", "signed_tchebycheff", "pbi"], nr_cap: [2, 4, 8]}
   SPEA2-SDE:
     offspring: 80
     mating_archive: 100
@@ -83,7 +83,7 @@ additional_city_methods:
   ALNS:
     init_solutions: 16
     archive_cap: 200
-    tuning_grid: {destroy_rate: [0.10, 0.20, 0.30], reaction_factor: [0.1, 0.2, 0.4], temp_decay: [0.99, 0.995]}
+    tuning_grid: {destroy_rate: [0.10, 0.20, 0.30], reaction_factor: [0.1, 0.2, 0.4], temp_decay: [0.985, 0.990, 0.995]}
   DDQN:
     gamma: 0.95
     hidden_dim: 48

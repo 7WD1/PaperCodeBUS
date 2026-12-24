@@ -12,6 +12,7 @@ from .instances import ProblemInstance
 from .metrics import hypervolume_3d
 from .operators import (
     composite_perturbation,
+    deduplicate_proposal,
     init_event_guided,
     init_greedy,
     init_proximity_random,
@@ -19,6 +20,7 @@ from .operators import (
     op1_segment_exchange,
     op2_dwell_guided_insertion,
     op3_local_bundle,
+    power_mutation,
     s6_relocation_screen,
 )
 from .scalarization import (
@@ -62,6 +64,8 @@ class DAGMOEAConfig:
     c_a: float = 0.85
     c_n: float = 0.05
     r_inv: float = -0.50
+    p_pow: float = 0.30
+    p_pow_gene: float = 0.18
     allocator_mode: AllocatorMode = AllocatorMode.TWO_PASS_WF
     priority_mode: PriorityKeyMode = PriorityKeyMode.DEADLINE_FIRST
     seed: int = 10201
@@ -164,12 +168,13 @@ class DAGMOEA:
         n_p = N - n_g - n_h
 
         pop_x: List[np.ndarray] = []
+        seen_init: set = set()
         for _ in range(n_g):
-            pop_x.append(init_greedy(self.inst, self.rng))
+            pop_x.append(deduplicate_proposal(init_greedy(self.inst, self.rng), seen_init, self.inst, self.rng))
         for _ in range(n_h):
-            pop_x.append(init_event_guided(self.inst, self.rng))
+            pop_x.append(deduplicate_proposal(init_event_guided(self.inst, self.rng), seen_init, self.inst, self.rng))
         for _ in range(n_p):
-            pop_x.append(init_proximity_random(self.inst, self.rng))
+            pop_x.append(deduplicate_proposal(init_proximity_random(self.inst, self.rng), seen_init, self.inst, self.rng))
 
         pop_res: List[EvaluationResult] = []
         archive: List[ArchiveEntry] = []
@@ -193,6 +198,7 @@ class DAGMOEA:
         stagnation = np.zeros(N, dtype=int)
         ema_gain = np.zeros(N, dtype=float)
         op_counts = np.zeros(4, dtype=int)
+        base_op_probs_sum = np.zeros(4, dtype=float)
         gen = 0
         # Shift origin below negative f_1 values so search HV stays strictly in (0, 1) without clamping
         f_floor = np.array([-5.0e6, 0.0, 0.0], dtype=float)
@@ -266,6 +272,7 @@ class DAGMOEA:
                     child = op0_sbx(p1, p2, self.inst, self.rng)
                 else:
                     op_counts[action] += 1
+                    base_op_probs_sum += self.selector._last_base_probs
                     pool_idx = np.where(is_bd)[0] if is_bd[i] and np.sum(is_bd) >= 2 else nbrs[i]
                     mate = int(self.rng.choice(pool_idx))
                     p1, p2 = pop_x[i], pop_x[mate]
@@ -283,6 +290,9 @@ class DAGMOEA:
                     else:
                         child = op3_local_bundle(p1, self.inst, self.rng)
 
+                    # Section 4.2.1: power mutation (p_pow=0.30, p_gene=0.18) + composite perturbation (c=0.7)
+                    if self.rng.random() < cfg.p_pow:
+                        child = power_mutation(child, self.inst, self.rng, p_gene=cfg.p_pow_gene)
                     child = composite_perturbation(child, self.inst, self.rng, strength=0.7)
 
                 res = self.evaluator.evaluate(child)
@@ -330,22 +340,29 @@ class DAGMOEA:
 
                 self.selector.observe(state, action, reward, path_eligible=path_eligible)
 
-            # Periodic SVD recentering (Eqs. 28-32) and independent HV-stall-gated restarts
+            # Periodic SVD recentering (Eqs. 28-32) and archive-seeded restarts (redirected + most-stagnated)
             hv_gate = (gen == cfg.g_rst) or (hv_rel_gain < 0.002)
             if (gen % cfg.g_rst == 0) and hv_gate and len(archive) >= 8:
+                chosen_rc: List[int] = []
                 if cfg.use_adaptive_dirs:
-                    in_indices = [j for j in range(N) if (not is_bd[j]) and stagnation[j] >= cfg.s_rc]
-                    if in_indices:
-                        in_indices.sort(key=lambda j: abs(W[j, 0] - W[j, 1]), reverse=True)
-                        quota = max(1, int(round(cfg.q_dir * np.sum(~is_bd))))
-                        chosen_rc = in_indices[:quota]
+                    # Eq. (28): J_g^quota = top q_dir interior directions by |w_{j,1} - w_{j,2}|, then stag >= S_rc
+                    all_interior = [j for j in range(N) if not is_bd[j]]
+                    all_interior.sort(key=lambda j: abs(W[j, 0] - W[j, 1]), reverse=True)
+                    quota = max(1, int(round(cfg.q_dir * len(all_interior)))) if all_interior else 0
+                    j_quota = all_interior[:quota]
+                    chosen_rc = [j for j in j_quota if stagnation[j] >= cfg.s_rc]
+                    if chosen_rc:
                         arch_objs = np.array([e.res.objectives for e in archive], dtype=float)
                         W = recenter_interior_directions(W, is_bd, arch_objs, chosen_rc, self.rng)
                         nbrs = compute_neighborhoods(W, cfg.t_n)
-                        for j in chosen_rc:
-                            stagnation[j] = 0
 
-                rst_targets = np.argsort(-stagnation)[:cfg.n_rst]
+                # Section 4.2.1: redirected AND most-stagnated indices receive up to n_rst restarts
+                most_stag = [int(j) for j in np.argsort(-stagnation) if int(j) not in chosen_rc]
+                rst_targets = (list(chosen_rc) + most_stag)[:cfg.n_rst]
+                # Reset stagnation on redirected indices after forming restart priority list
+                for j in chosen_rc:
+                    stagnation[j] = 0
+
                 for j in rst_targets:
                     if self.evaluator.eval_count >= E - cfg.e_ver:
                         break
@@ -380,6 +397,9 @@ class DAGMOEA:
 
         op_entry, is_eligible = select_operating_plan(archive if archive else [ArchiveEntry(pop_x[0], pop_res[0])])
 
+        base_tot = float(np.sum(base_op_probs_sum))
+        base_op_shares = (base_op_probs_sum / base_tot).tolist() if base_tot > 0 else [0.25, 0.25, 0.25, 0.25]
+
         return {
             "eval_count": self.evaluator.eval_count,
             "archive_size": len(archive),
@@ -387,4 +407,5 @@ class DAGMOEA:
             "operating_plan": op_entry.res,
             "eligible": is_eligible,
             "op_counts": op_counts.tolist(),
+            "base_op_shares": base_op_shares,
         }

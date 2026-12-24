@@ -102,26 +102,26 @@ def recenter_interior_directions(
     s_rc = np.maximum(np.max(archive_objs, axis=0) - z_rc, 1e-9)
     F_hat = (archive_objs - z_rc) / s_rc
 
-    # Compromise segment prioritization (Eq. 31)
-    seg_mask = F_hat[:, 0] >= (1.0 - w_comp)
-    pts = F_hat[seg_mask] if int(np.sum(seg_mask)) >= n_seg_rc else F_hat
-
-    # Thin SVD principal front direction (Eq. 29)
-    C = pts - np.mean(pts, axis=0, keepdims=True)
+    # Thin SVD principal front direction on full normalized archive (Eqs. 29-30)
+    C = F_hat - np.mean(F_hat, axis=0, keepdims=True)
     _, _, Vt = np.linalg.svd(C, full_matrices=False)
     v1 = Vt[0]
-    proj = pts @ v1
+    proj = F_hat @ v1
     order = np.argsort(proj)
     mu = proj[order]
     n_pts = len(mu)
-    gaps = np.zeros(n_pts, dtype=float)
+    gaps_by_orig = np.zeros(n_pts, dtype=float)
     for k in range(n_pts):
         left = (mu[k] - mu[k - 1]) if k > 0 else 0.0
         right = (mu[k + 1] - mu[k]) if k < n_pts - 1 else 0.0
-        gaps[k] = max(left, right)
+        gaps_by_orig[order[k]] = max(left, right)
 
-    top_k = order[np.argsort(-gaps)[:min(n_anc, n_pts)]]
-    anchors = pts[top_k]
+    # Compromise segment anchor prioritization (Eq. 31) with fallback to full archive
+    seg_idx = np.where(F_hat[:, 0] >= (1.0 - w_comp))[0]
+    cand_idx = seg_idx if len(seg_idx) >= n_seg_rc else np.arange(n_pts)
+    cand_sorted = cand_idx[np.argsort(-gaps_by_orig[cand_idx])]
+    top_k = cand_sorted[:min(n_anc, len(cand_sorted))]
+    anchors = F_hat[top_k]
     d_u = anchors / np.maximum(np.sum(anchors, axis=1, keepdims=True), 1e-9)
     d_bar = np.mean(d_u, axis=0)
     d_bar = d_bar / max(float(np.sum(d_bar)), 1e-9)

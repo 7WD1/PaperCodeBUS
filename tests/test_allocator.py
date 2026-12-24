@@ -1,4 +1,4 @@
-"""60 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
+"""64 unit tests verifying Algorithm 1, Propositions 1 & 2, Theorem 2, 3D HV, evaluator, baselines, and DAG-MOEA."""
 
 from __future__ import annotations
 
@@ -530,6 +530,69 @@ class TestPaperCodeBUS(unittest.TestCase):
         for fn in (run_c_nsga2, run_imopso, run_vns_zp, run_dls_tou, run_attndrl):
             out = fn(inst, budget=25, seed=10301, allocator_mode=AllocatorMode.ONE_PASS_PROP)
             self.assertEqual(out["eval_count"], 25)
+
+    def test_61_deduplication_and_power_mutation(self):
+        from dag_moea.operators import deduplicate_proposal, init_greedy, power_mutation
+        inst = generate_synthetic_instance(seed=20260901, n_buses=8, n_routes=4, n_sites=6, n_hubs=4, n_slots=36, n_anchored=30)
+        rng = np.random.default_rng(7)
+        seen = set()
+        props = [deduplicate_proposal(init_greedy(inst, rng), seen, inst, rng) for _ in range(6)]
+        unique_keys = {p.tobytes() for p in props}
+        self.assertEqual(len(unique_keys), 6)
+        mut = power_mutation(props[0], inst, rng, p_gene=1.0)
+        n_b, K = inst.n_buses, inst.n_requests
+        for k in inst.anchored_indices:
+            if props[0][n_b + k] >= 0:
+                self.assertGreaterEqual(mut[n_b + K + k], 1)
+                self.assertLessEqual(mut[n_b + K + k], inst.L_max)
+
+    def test_62_s3_recentering_svd_order_and_restarts(self):
+        from dag_moea.scalarization import recenter_interior_directions
+        W, is_bd = das_dennis_directions(H=12, M=3, N=80, theta_bd=0.50)
+        rng = np.random.default_rng(11)
+        arch = np.column_stack([
+            np.linspace(-200.0, 50.0, 20),
+            np.linspace(500.0, 100.0, 20),
+            np.linspace(1200.0, 1400.0, 20),
+        ])
+        in_idx = np.where(~is_bd)[0][:4].tolist()
+        W_new = recenter_interior_directions(W, is_bd, arch, in_idx, rng)
+        self.assertTrue(np.allclose(W_new[is_bd], W[is_bd]))
+        self.assertTrue(np.allclose(np.sum(W_new, axis=1), 1.0, atol=1e-9))
+        self.assertFalse(np.allclose(W_new[in_idx], W[in_idx]))
+
+    def test_63_exp3_steered_importance_and_base_op_shares(self):
+        from dag_moea.selector import EXP3Selector
+        sel = EXP3Selector(gamma=0.10, eta=0.12)
+        rng = np.random.default_rng(19)
+        act = sel.select_with_steering(np.zeros(6), 0.85, late_phase=True, q_steer=0.80, rng=rng)
+        self.assertAlmostEqual(float(sel._last_base_probs[2]), 0.25, places=6)
+        self.assertAlmostEqual(float(sel._last_steered_probs[2]), 0.45, places=6)
+        sel.observe(np.zeros(6), act, 0.8, path_eligible=True)
+        inst = generate_synthetic_instance(seed=20260901, n_buses=8, n_routes=4, n_sites=6, n_hubs=4, n_slots=36, n_anchored=30)
+        out = DAGMOEA(inst, DAGMOEAConfig(budget=160, pop_size=16, selector_name="uniform", seed=42)).run()
+        self.assertAlmostEqual(out["base_op_shares"][2], 0.25, places=6)
+        self.assertGreater(sum(out["op_counts"][2:]), sum(out["op_counts"][:2]))
+
+    def test_64_exact_benchmark_realizations_and_dwell_floor(self):
+        expected_b1 = [
+            (20260926, 409, 216, 13041.6, 126, 1846.3),
+            (20260927, 421, 248, 13118.2, 132, 1912.7),
+            (20260928, 397, 204, 12925.4, 126, 1793.5),
+        ]
+        for sid, exp_t, exp_f, exp_a, exp_s, exp_S in expected_b1:
+            inst = generate_synthetic_instance(seed=sid)
+            serv = inst.serviceable_anchored_ids()
+            self.assertEqual(int(inst.bus_round_trips.sum()), exp_t)
+            self.assertEqual(len(inst.floating_indices), exp_f)
+            self.assertAlmostEqual(sum(r.demand_kWh for r in inst.requests if r.is_anchored), exp_a, delta=0.15)
+            self.assertEqual(len(serv), exp_s)
+            self.assertAlmostEqual(sum(inst.requests[k].demand_kWh for k in serv), exp_S, delta=0.15)
+        nm = generate_ningbo_measured_instance(20251013)
+        nm_serv = nm.serviceable_anchored_ids()
+        self.assertEqual(len(nm_serv), 158)
+        self.assertAlmostEqual(sum(nm.requests[k].demand_kWh for k in nm_serv), 2318.6, delta=0.15)
+        self.assertTrue(bool(np.any((nm.proximity_matrix > 0.06) & (nm.proximity_matrix < 0.99))))
 
 
 if __name__ == "__main__":

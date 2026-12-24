@@ -25,6 +25,7 @@ from .instances import (
     generate_synthetic_instance,
 )
 from .metrics import hypervolume_3d, igd, nondominated_mask, pooled_normalize
+from .operators import deduplicate_proposal, power_mutation
 from .scalarization import (
     compute_neighborhoods,
     das_dennis_directions,
@@ -52,6 +53,8 @@ __all__ = [
     "igd",
     "nondominated_mask",
     "pooled_normalize",
+    "power_mutation",
+    "deduplicate_proposal",
     "ChronologicalEvaluator",
     "EvaluationResult",
     "compute_neighborhoods",

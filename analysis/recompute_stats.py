@@ -152,6 +152,21 @@ def main() -> None:
         ["One_pass_prop", "Greedy_priority", "Prop_1pass_res", "Max_min_fair", "Two_pass_WF_demand", "Two_pass_WF_index"],
     )
 
+    op_path = data_dir / "per_run_operational.csv"
+    if op_path.exists():
+        print("\n=== Per-Run Raw Operational Summary Recomputed Directly from 30 Rows (Tables 14-16) ===")
+        with open(op_path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        print(f"{'Method':12s} {'Elig':>6s} {'Deliv (SD)':>16s} {'Wait (SD)':>14s} {'Cost (SD)':>16s}")
+        print("-" * 70)
+        for m in ["DAG-MOEA", "C-NSGA-II", "IMOPSO", "VNS-ZP", "DLS-TOU", "AttnDRL"]:
+            sub = [r for r in rows if r["method"] == m]
+            d = np.array([float(r["delivered_kWh"]) for r in sub])
+            w = np.array([float(r["delta_wait_s"]) for r in sub])
+            c = np.array([float(r["cost_ratio"]) for r in sub])
+            e = sum(int(r["eligible"]) for r in sub)
+            print(f"{m:12s} {e:2d}/30  {d.mean():7.1f} ({d.std(ddof=1):5.1f})  {w.mean():+5.1f} ({w.std(ddof=1):4.1f})  {c.mean():.3f} ({c.std(ddof=1):.3f})")
+
 
 if __name__ == "__main__":
     main()

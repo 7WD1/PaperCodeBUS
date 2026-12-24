@@ -75,7 +75,11 @@ def solve_f2_cpsat(
     Models continuous-scaled per-slot delivery d_{k,i,t} bounded by per-slot V2V power cap
     eta_v * P(L) * delta_t * z_{k,i,t} and physical site cap P^cap (Eq. 10), enforcing at most
     one active delivery per bus per slot (Eq. 9) and usable battery energy per bus (Eq. 7).
-    Optional `f3_upper_bound` supports epsilon-constraint Pareto frontier enumeration for K <= 24.
+    On disjoint-window instances (such as Theorem 2), this feasible set coincides identically with
+    `ChronologicalEvaluator`; on overlapping-window instances, free per-slot power dispatch forms a
+    valid lower-bound relaxation of Algorithm 1's deterministic rho_k arbitration, making DAG-MOEA's
+    dual-bound gaps in Table 22 conservative upper bounds. Optional `f3_upper_bound` supports
+    epsilon-constraint Pareto frontier enumeration for K <= 24.
     """
     try:
         from ortools.sat.python import cp_model

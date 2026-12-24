@@ -26,6 +26,7 @@ from .evaluator import ChronologicalEvaluator
 from .instances import ProblemInstance
 from .operators import (
     composite_perturbation,
+    deduplicate_proposal,
     init_greedy,
     init_proximity_random,
     op2_dwell_guided_insertion,
@@ -136,8 +137,10 @@ def run_c_nsga2(
     pop: List[ArchiveEntry] = []
     archive: List[ArchiveEntry] = []
 
+    seen_init: set = set()
     for i in range(n_init):
-        x = init_greedy(inst, rng) if i < max(2, n_init // 5) else init_proximity_random(inst, rng)
+        raw_x = init_greedy(inst, rng) if i < max(2, n_init // 5) else init_proximity_random(inst, rng)
+        x = deduplicate_proposal(raw_x, seen_init, inst, rng)
         e = ArchiveEntry(x, ev.evaluate(x))
         pop.append(e)
         if e.res.feasible:
@@ -171,18 +174,28 @@ def run_c_nsga2(
 
             child = composite_perturbation(child, inst, rng, strength=0.7)
 
-            # Late local search triggered at 30% remaining budget (+/-1, +/-2 power steps)
-            if rem_frac <= late_trigger_rem and anchored:
-                sel = rng.choice(anchored, size=min(12, len(anchored)), replace=False)
-                for k in sel:
-                    if child[n_b + k] >= 0:
-                        step = int(rng.choice([-2, -1, 1, 2]))
-                        child[n_b + K + k] = int(np.clip(child[n_b + K + k] + step, 1, inst.L_max))
-
             e = ArchiveEntry(child, ev.evaluate(child))
-            offspring.append(e)
             if e.res.feasible:
                 archive, _ = update_nondominated(archive, e, 200)
+
+            # Late improving local search triggered at 30% remaining budget (+/-1, +/-2 power steps)
+            if rem_frac <= late_trigger_rem and anchored and ev.eval_count < budget:
+                nbr = child.copy()
+                sel = rng.choice(anchored, size=min(12, len(anchored)), replace=False)
+                for k in sel:
+                    if nbr[n_b + k] >= 0:
+                        step = int(rng.choice([-2, -1, 1, 2]))
+                        nbr[n_b + K + k] = int(np.clip(nbr[n_b + K + k] + step, 1, inst.L_max))
+                e_nbr = ArchiveEntry(nbr, ev.evaluate(nbr))
+                if e_nbr.res.feasible:
+                    archive, _ = update_nondominated(archive, e_nbr, 200)
+                    if (not e.res.feasible) or dominates(e_nbr.res.objectives, e.res.objectives) or (
+                        not dominates(e.res.objectives, e_nbr.res.objectives)
+                        and e_nbr.res.f2_unserved_kWh < e.res.f2_unserved_kWh
+                    ):
+                        e = e_nbr
+
+            offspring.append(e)
 
         combined = pop + offspring
         ranks, cd = _fast_nondominated_sort_crowding(combined)

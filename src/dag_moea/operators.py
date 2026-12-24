@@ -268,6 +268,41 @@ def op3_local_bundle(
     return child
 
 
+def power_mutation(
+    x: np.ndarray,
+    inst: ProblemInstance,
+    rng: np.random.Generator,
+    p_gene: float = 0.18,
+) -> np.ndarray:
+    """Section 4.2.1 power mutation: nudge active anchored power levels by +/-1 with probability p_gene."""
+    n_b, K = inst.n_buses, inst.n_requests
+    child = x.copy()
+    for k in inst.anchored_indices:
+        if child[n_b + k] >= 0 and rng.random() < p_gene:
+            child[n_b + K + k] = int(np.clip(child[n_b + K + k] + int(rng.choice([-1, 1])), 1, inst.L_max))
+    return child
+
+
+def deduplicate_proposal(
+    x: np.ndarray,
+    seen_keys: Set[bytes],
+    inst: ProblemInstance,
+    rng: np.random.Generator,
+    strength: float = 0.7,
+) -> np.ndarray:
+    """Section 4.1: any post-greedy duplicate receives composite perturbation and offset repair."""
+    cand = x.copy()
+    key = cand.tobytes()
+    attempts = 0
+    while key in seen_keys and attempts < 8:
+        cand = composite_perturbation(cand, inst, rng, strength=strength)
+        cand[:inst.n_buses] = inst.project_offsets(cand[:inst.n_buses])
+        key = cand.tobytes()
+        attempts += 1
+    seen_keys.add(key)
+    return cand
+
+
 def composite_perturbation(
     x: np.ndarray,
     inst: ProblemInstance,
